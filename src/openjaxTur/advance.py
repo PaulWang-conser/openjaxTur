@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from . import config, digitalfilter, io, slices, statistics, tecplot, turbulentModel
@@ -73,35 +74,75 @@ def temperature_violation(count, first_flat, nj, nk):
     return stage, rest // nk
 
 
-def _state_valid(cons, lo, blocks, params):
-    """每步快检各块内区：状态全部有限、rho > 0、T > 0。全部合法返回 True。
+def _valid_check(block, paired):
+    """一块的状态快检 jit：内区物性有限、rho > 0、T > 0，归约成一个布尔标量。
 
-    各块在自己的设备上归约成布尔标量、逐块取回主机再合并（多卡时各块设备不同，不能把
-    不同设备上的布尔量直接相与）；只查物性是否还可推进，
-    不替代存盘步的完整检查。two-float 时把高位与低位相加（lo 非 None）；
+    每块按自己的网格形状编一次，每步只调度一次；原来那十来个逐元素 op 在宿主端逐个
+    急切分发（多卡时每块在各自设备上跑）。two-float 时把高位与低位相加（lo 非 None）；
     T 的算法同 boundary.primitive。
     """
-    import jax.numpy as jnp
+    inner = block.grid.inner()
 
-    for block in blocks:
-        inner = block.grid.inner()
-        q = jnp.asarray(cons[block.name][inner])
-        if lo is not None:
-            q = q + jnp.asarray(lo[block.name][inner])
-        rho = q[0]
+    def compute(q, low, cv):
+        data = q[inner]
+        if low is not None:
+            data = data + low[inner]
+        rho = data[0]
         rho_safe = jnp.where(rho > 0.0, rho, 1.0)
-        u = q[1] / rho_safe
-        v = q[2] / rho_safe
-        w = q[3] / rho_safe
-        temp = ((q[4] - 0.5 * rho_safe * (u * u + v * v + w * w))
-                / (rho_safe * params.Cv))
-        good = (jnp.isfinite(q).all()
+        u = data[1] / rho_safe
+        v = data[2] / rho_safe
+        w = data[3] / rho_safe
+        temp = ((data[4] - 0.5 * rho_safe * (u * u + v * v + w * w))
+                / (rho_safe * cv))
+        return (jnp.isfinite(data).all()
                 & (rho > 0.0).all()
                 & jnp.isfinite(temp).all()
                 & (temp > 0.0).all())
-        if not bool(good):
-            return False
-    return True
+
+    if paired:
+        return jax.jit(lambda q, low, cv: compute(q, low, cv))
+    return jax.jit(lambda q, cv: compute(q, None, cv))
+
+
+def _state_valid(cons, lo, blocks, params, checks=None):
+    """每步快检各块内区：状态全部有限、rho > 0、T > 0。全部合法返回 True。
+
+    ``checks`` 是 :func:`_valid_check` 编好的逐块快检（``advance.run`` 建一次）；没给时
+    退回逐 op 的急切算法（直接调用本函数的测试等）。各块的布尔标量汇到同一张卡相与，
+    整步只取回主机一次（多卡时不同设备上的布尔量不能直接相与）；只查物性是否还可推进，
+    不替代存盘步的完整检查。
+    """
+    target = next((device for device in (getattr(block, "device", None) for block in blocks)
+                   if device is not None), None)
+    combined = None
+    for index, block in enumerate(blocks):
+        if checks is not None and checks[index] is not None:
+            if lo is None:
+                good = checks[index](cons[block.name], params.Cv)
+            else:
+                good = checks[index](cons[block.name], lo[block.name], params.Cv)
+        else:
+            inner = block.grid.inner()
+            q = jnp.asarray(cons[block.name][inner])
+            if lo is not None:
+                q = q + jnp.asarray(lo[block.name][inner])
+            rho = q[0]
+            rho_safe = jnp.where(rho > 0.0, rho, 1.0)
+            u = q[1] / rho_safe
+            v = q[2] / rho_safe
+            w = q[3] / rho_safe
+            temp = ((q[4] - 0.5 * rho_safe * (u * u + v * v + w * w))
+                    / (rho_safe * params.Cv))
+            good = (jnp.isfinite(q).all()
+                    & (rho > 0.0).all()
+                    & jnp.isfinite(temp).all()
+                    & (temp > 0.0).all())
+        if target is not None:
+            device = getattr(block, "device", None)
+            if device is None or (device.platform, device.id) != (target.platform, target.id):
+                good = jax.device_put(good, target)
+        combined = good if combined is None else (combined & good)
+    return True if combined is None else bool(combined)
 
 
 def _save_bad_state(started, cons, lo, t, step, dt):
@@ -176,6 +217,7 @@ def run(started: StartedRun, converted_sink=None):
     inlet = started.inlet              # 数字滤波入口在 tₙ 的状态；没开是 None
     lo = started.lo                    # two-float 模式的 pair 低位；别的模式是 None
     t0 = time.time()
+    valid_checks = [_valid_check(block, lo is not None) for block in blocks]
     # 上一条显示行的时间和步号：两条显示行之间平均每步走多久。步号从起步的算起，续算时不是 0
     shown_at, shown_step = t0, step
     while step < started.total_steps:
@@ -214,7 +256,7 @@ def run(started: StartedRun, converted_sink=None):
                     f"{where} stage")
         t += dt
         step += 1
-        if not _state_valid(cons, lo, blocks, params):
+        if not _state_valid(cons, lo, blocks, params, valid_checks):
             path, detail = _save_bad_state(started, cons, lo, t, step, dt)
             print(f"invalid state at step {step} t={t:.6f}: "
                   f"{detail or 'non-finite or non-positive rho/T'}; saved {path}")
