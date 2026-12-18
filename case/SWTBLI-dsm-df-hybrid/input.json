@@ -23,11 +23,7 @@
     "turbulence": "les-dsm"
   },
   "numerics": {
-    "scheme": "hybrid-up7w7w5JAM",
-    "theta": [
-      0.02,
-      0.1
-    ],
+    "scheme": "WENO7",
     "viscous": true,
     "vis_order": "CD6",
     "precision_plan": "two-float",

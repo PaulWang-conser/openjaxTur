@@ -2,11 +2,11 @@
 
 复现论文：童福林、段俊亦、周桂宇、李新亮，《激波/湍流边界层干扰压力脉动特性数值研究》，
 力学学报 2021, 53(7): 1829-1841，doi:10.6052/0459-1879-21-094。
-方法：`les-dsm` + 数字滤波（DF）入口 + `hybrid-up7w7w5JAM` + CD6 粘性，two-float 精度。
+方法：`les-dsm` + 数字滤波（DF）入口 + `WENO7` + CD6 粘性，two-float 精度（原混格式 `hybrid-up7w7w5JAM` θ=[0.02,0.1] 在壁面加热启动压缩波前逐面切换发散，改用 WENO7，见 §9）。
 **坐标单位按论文用 mm**（1 坐标单位 = 1 mm）；`Re∞ = 2.5×10^4 mm^-1` → `Re = 25000`。
 
 > 本稿方案已获确认并生成网格 `SWTBLI_4blk.cgns`（229.64 MB，本地文件，已被 `.gitignore` 忽略）；
-> **尚未跑算例**，入口剖面/目标文件与顶边激波脚本待补。
+> 入口/目标剖面与顶边激波脚本已生成；2026-12-18 试算后无粘格式改为 `WENO7`（见 §9）。
 
 ---
 
@@ -237,7 +237,7 @@ DF 入口段 `Δx+` 从约 100 逐步加密到 38.9，给合成湍流足够的�
                "inflow": "digital_filter", "inflow_profile": "SWTBLI_inlet.dat"},
   "physics": {"Re": 25000, "Ama": 2.25, "ref_t": 169.44, "pr": 0.7, "prt": 0.9,
               "turbulence": "les-dsm"},
-  "numerics": {"scheme": "hybrid-up7w7w5JAM", "theta": [0.02, 0.1],
+  "numerics": {"scheme": "WENO7",
                "viscous": true, "vis_order": "CD6",
                "precision_plan": "two-float", "compile_cache": true},
   "digitalfilter": {"target": "SWTBLI_target.dat", "seed": 20261218,
@@ -290,6 +290,10 @@ DF 入口段 `Δx+` 从约 100 逐步加密到 38.9，给合成湍流足够的�
    坐标/长度 in→mm ×25.4 后重采样到 131 行），已生成 `SWTBLI_inlet.dat` / `SWTBLI_target.dat`。
 4. 统计/切片从 `t=137.6`（一个通流 `Lx/U∞`）开始，`end_time=500`；`time_mean=time_coll=137.6`。
    DF 上游发展是否配准（3 个站）等短跑结果核对。
+5. 无粘格式：原 `hybrid-up7w7w5JAM`（θ=[0.02,0.1]）在第 119/120 步于壁面启动压缩波前
+   （j≈22–27、y≈0.08–0.10 mm，Jameson θ≈0.01–0.03 跨阈值）逐面切换产生网格尺度振荡而
+   发散（NaN）；从第 115 步检查点续算的对照试验里纯 UP7、纯 WENO7、θ=[0.05,0.1] 均压住
+   扰动。2026-12-18 经确认改用 `WENO7`。
 
 ---
 
