@@ -4,14 +4,16 @@
 Reads the final Tecplot binary field plate_df_4blk-field-00060728.plt (local
 only, not committed: 349 MB) and writes continuous-colour contour figures:
 
-  figures/slice_xy_mach.png  Mach number on the mid-span x-y plane (z = 0.0875)
-  figures/slice_xz_u.png     streamwise velocity near the wall (j = 6, y = 1.3e-3)
+  figures/slice_xy_mach.png  Mach number on the mid-span x-y plane (z = 0.0875),
+                             study region x = 2.0..2.5
+  figures/slice_xz_u.png     streamwise velocity near the wall (j = 6, y = 1.3e-3),
+                             study region x = 2.0..2.5
   figures/slice_yz_mach.png  Mach number on the y-z plane at x = 2.25
 
 The four blocks are stitched along x across their 1-to-1 interfaces (the
 duplicate interface plane is dropped), so the contours are continuous across
 blocks. Colour maps are continuous (Gouraud-shaded pcolormesh, no discrete
-levels).
+levels). All axes use equal aspect (no geometric stretching).
 
 Run:
   python case/les-dsm-df-hybrid/plot_slices.py
@@ -108,39 +110,45 @@ def main():
     j_wall = 6
     ix = int(np.argmin(np.abs(x - 2.25)))
 
-    # 1) x-y mid-span Mach number
-    fig, ax = plt.subplots(figsize=(7.4, 3.3))
+    study = (2.0, 2.5)
+    y_lim = 0.15
+
+    # 1) x-y mid-span Mach number (study region)
+    fig, ax = plt.subplots(figsize=(7.4, 2.9))
     X, Y = np.meshgrid(x, y, indexing="xy")
     draw(ax, fig, X, Y, f["Ma"][k_mid], xlabel=r"$x$", ylabel=r"$y$",
-         title=r"Mach number, $z = %.4f$ (mid-span)" % z[k_mid],
+         title=r"Mach number, $z = %.4f$ (mid-span), study region" % z[k_mid],
          clabel=r"$Ma$", vmin=0.0, vmax=2.4)
-    ax.set_xlim(float(x[0]), float(x[-1]))
-    ax.set_ylim(0.0, 0.15)
+    ax.set_xlim(*study)
+    ax.set_ylim(0.0, y_lim)
+    ax.set_aspect("equal", adjustable="box")
     fig.tight_layout()
     fig.savefig(FIG / "slice_xy_mach.png", dpi=200)
     plt.close(fig)
 
-    # 2) x-z near-wall streamwise velocity
-    fig, ax = plt.subplots(figsize=(7.4, 3.0))
+    # 2) x-z near-wall streamwise velocity (study region)
+    fig, ax = plt.subplots(figsize=(7.4, 3.2))
     X, Z = np.meshgrid(x, z, indexing="xy")
     U = f["u"][:, j_wall, :]
     draw(ax, fig, X, Z, U, xlabel=r"$x$", ylabel=r"$z$",
-         title=r"streamwise velocity $u$, $y = %.4f$ (j = %d)" % (y[j_wall], j_wall),
+         title=r"streamwise velocity $u$, $y = %.4f$ (j = %d), study region" % (y[j_wall], j_wall),
          clabel=r"$u / U_\infty$", vmin=float(U.min()), vmax=float(U.max()))
-    ax.set_xlim(float(x[0]), float(x[-1]))
+    ax.set_xlim(*study)
     ax.set_ylim(float(z[0]), float(z[-1]))
+    ax.set_aspect("equal", adjustable="box")
     fig.tight_layout()
     fig.savefig(FIG / "slice_xz_u.png", dpi=200)
     plt.close(fig)
 
     # 3) y-z cross-stream Mach number at x = 2.25
-    fig, ax = plt.subplots(figsize=(6.2, 3.6))
+    fig, ax = plt.subplots(figsize=(5.8, 5.2))
     Zg, Yg = np.meshgrid(z, y, indexing="xy")
     draw(ax, fig, Zg, Yg, f["Ma"][:, :, ix].T, xlabel=r"$z$", ylabel=r"$y$",
          title=r"Mach number, $x = %.2f$" % x[ix],
          clabel=r"$Ma$", vmin=0.0, vmax=2.4)
     ax.set_xlim(float(z[0]), float(z[-1]))
-    ax.set_ylim(0.0, 0.15)
+    ax.set_ylim(0.0, y_lim)
+    ax.set_aspect("equal", adjustable="box")
     fig.tight_layout()
     fig.savefig(FIG / "slice_yz_mach.png", dpi=200)
     plt.close(fig)

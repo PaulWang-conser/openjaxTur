@@ -24,8 +24,8 @@ Prt = 0.9, isothermal wall Tw = 1.9.
 | figures/study_cf.png | skin friction in the study region x in [2.0, 2.5] vs DNS and SST |
 | figures/study_velocity_transforms.png | van Driest mean velocity vs literature and law of the wall; all transformations at x = 2.25 |
 | figures/study_reynolds_stress.png | Reynolds stresses vs Pirozzoli 2011 (compressible) and Jimenez 2010 (incompressible) |
-| figures/slice_xy_mach.png | Mach number on the mid-span x-y plane (z = 0.0875) |
-| figures/slice_xz_u.png | streamwise velocity on the near-wall x-z plane (y = 0.0013, j = 6) |
+| figures/slice_xy_mach.png | Mach number on the mid-span x-y plane (z = 0.0875), study region x = 2.0..2.5 |
+| figures/slice_xz_u.png | streamwise velocity on the near-wall x-z plane (y = 0.0013, j = 6), study region x = 2.0..2.5 |
 | figures/slice_yz_mach.png | Mach number on the y-z plane at x = 2.25 |
 | reference/ | DNS skin friction, SST reference slices, literature data |
 | plot_comparison.py | regenerates the three comparison figures from profiles/ and reference/ |
@@ -34,8 +34,10 @@ Prt = 0.9, isothermal wall Tw = 1.9.
 ## Snapshots
 
 Instantaneous cross-section contours of the final field at t = 12 (step 60728).
-The four blocks are stitched across their 1-to-1 interfaces, and the colour maps
-are continuous (Gouraud-shaded `pcolormesh`, no discrete contour levels):
+The four blocks are stitched across their 1-to-1 interfaces, the colour maps
+are continuous (Gouraud-shaded `pcolormesh`, no discrete contour levels), and
+all axes use equal aspect (no geometric stretching). The x-y and x-z snapshots
+cover the study region x = 2.0..2.5:
 
 ![Mach number on the mid-span x-y plane](figures/slice_xy_mach.png)
 
