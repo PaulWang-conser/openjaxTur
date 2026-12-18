@@ -134,12 +134,15 @@ DF 入口段 `Δx+` 从约 100 逐步加密到 38.9，给合成湍流足够的�
 - 每个保存步另写检查点 `<前缀>-istep-XXXXXXXX.npz`，two-float 下约 0.2~0.4 GB/个，
   按 2000 步间隔、总步数几万~十几万时监控磁盘（本地 D 盘可用约 300 GB）。
 
-### 6.3 暂定计算时长（待短跑确认）
+### 6.3 计算时长（已定：一个通流后开始统计）
 
-- 建议初值：`time.dt=0.00165, end_time=500`；`statistics.time_mean=300`；
-  `collection.time_coll=300`；`statistics.istride=20`；
-  先短跑（例如 end_time=20~50）确认 CFL、数字滤波稳定性、CFL<1 与入口发展，
-  再按机器耗时/磁盘调整 300/500 这两个值。
+- `time.dt=0.00165, end_time=500`；`statistics.time_mean=137.6`；
+  `collection.time_coll=137.6`（一个通流 `Lx/U∞=137.6`）；`statistics.istride=20`；
+  `stridecoll=20`；`kstep_save=2000`。
+- 总步数 `ceil(500/0.00165)=303031`；到一个通流约 83394 步（统计首个采样在
+  83400 步，`step%20==0`）。
+- 启动后先看 `cfl_convective` 实际报告（要求 <1）与数字滤波稳定性，再决定是否需要
+  减 dt；用时可从 `progress.html` 按实测速度外推。
 
 ### 6.4 切片采集（collection，N_coll=15，`stridecoll=20`）
 
@@ -223,11 +226,12 @@ DF 入口段 `Δx+` 从约 100 逐步加密到 38.9，给合成湍流足够的�
 
 ---
 
-## 8. input.json 方案（待生成网格/入口后再落地）
+## 8. input.json 方案（已落地）
 
 ```json
 {
   "case": {"name": "external_flow"},
+  "specificboundary": "incident_shock_top.py",
   "mesh": {"format": "cgns", "file": "SWTBLI_4blk.cgns"},
   "boundary": {"wall_temperature": 1.9, "aoa": 0, "aoss": 0,
                "inflow": "digital_filter", "inflow_profile": "SWTBLI_inlet.dat"},
@@ -241,9 +245,9 @@ DF 入口段 `Δx+` 从约 100 逐步加密到 38.9，给合成湍流足够的�
   "time": {"dt": 0.00165, "end_time": 500},
   "output": {"dir": "output", "kstep_show": 500, "kstep_save": 2000,
              "rolling_plt": true},
-  "statistics": {"istride": 20, "time_mean": 300},
+  "statistics": {"istride": 20, "time_mean": 137.6},
   "collection": {
-    "N_coll": 15, "time_coll": 300, "stridecoll": 20,
+    "N_coll": 15, "time_coll": 137.6, "stridecoll": 20,
     "slices": [
       {"iblk": 0, "ib": 1, "ie": 235, "jb": 1,  "je": 1,   "kb": 1,  "ke": 81},
       {"iblk": 1, "ib": 1, "ie": 237, "jb": 1,  "je": 1,   "kb": 1,  "ke": 81},
@@ -266,19 +270,26 @@ DF 入口段 `Δx+` 从约 100 逐步加密到 38.9，给合成湍流足够的�
 ```
 
 `flux_scale` 自动由 `global_vertices=[942,131,81]` 算出 `(10400, 75280, 122330)`，不写。
-`SWTBLI_inlet.dat` / `SWTBLI_target.dat` 需按本网格 `ny=131` 重新生成（尚未提供）；
-顶边激波特殊边界脚本也在后续实现。
+入口/目标由 `make_swtbli_inlet.py` 从旧 `les-dsm-df-hybrid` 的 `plate_inlet.dat` /
+`plate_target.dat` 换算生成（y 与长度尺度 in→mm ×25.4、重采样到本网格 131 个 j 节点；
+超过旧剖面顶 7.62 mm 的段取自由来流、目标应力 0）：`SWTBLI_inlet.dat`、`SWTBLI_target.dat`。
+顶边入射激波由 `src/openjaxTur/special_boundaries/incident_shock_top.py` 实现（`j+` 远场边
+`x≥82.2 mm` 覆盖为 `Ma=2.25, β=33.2°` 的 Rankine–Hugoniot 波后状态，其余保持来流）。
+进度追踪页 `progress.html` 用浏览器选择算例目录（或 `output/`）后读取检查点/切片/`run.log`
+显示步数、统计起点、速度与 ETA；把 stdout 写到算例目录的 `run.log` 时可精确到 500 步。
 
 ---
 
-## 9. 待确认
+## 9. 已确认参数（2026-12-18）
 
-1. 网格规模 10.00M 节点（`942×131×81`）、4 块、`Δx+≈38.9`、`y1+≈0.75`、`δ` 内 89 节点、
-   上段最大间距 0.576 mm、`Δz+≈20.2` 是否按此执行？
-2. `dt=0.00165`（预计 CFL≈0.50<1）、`kstep_save=2000`、`rolling_plt=true` 是否接受？
-3. 入口剖面来源：用 Fluent RANS 新算 x=0（或某上游站）的薄湍流边界层剖面，还是用旧剖面
-   重新标度/前驱 LES？确认后生成 131 行 `SWTBLI_inlet.dat`/`SWTBLI_target.dat`。
-4. 统计时窗初值（`time_mean=300, time_coll=300, end_time=500`）是否先按此试，短跑后按耗时调整？
+1. 网格 10.00M 节点（`942×131×81`）、4 块、`Δx+≈38.9`、`y1+≈0.75`、`δ` 内 89 节点、
+   上段最大间距 0.576 mm、`Δz+≈20.2`：已生成 `SWTBLI_4blk.cgns`（229.64 MB，不入库）。
+2. `dt=0.00165`（预计 CFL≈0.50）、`kstep_save=2000`、`rolling_plt=true`：已写入
+   `input.json`；启动后以 `cfl_convective` 实际报告为准。
+3. 入口剖面：用旧 `les-dsm-df-hybrid` 的 `plate_inlet.dat` / `plate_target.dat`（同工况，
+   坐标/长度 in→mm ×25.4 后重采样到 131 行），已生成 `SWTBLI_inlet.dat` / `SWTBLI_target.dat`。
+4. 统计/切片从 `t=137.6`（一个通流 `Lx/U∞`）开始，`end_time=500`；`time_mean=time_coll=137.6`。
+   DF 上游发展是否配准（3 个站）等短跑结果核对。
 
 ---
 

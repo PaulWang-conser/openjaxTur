@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SWTBLI 计算进度</title>
+  <style>
+    :root { color-scheme: light; font-family: "Microsoft YaHei", "Segoe UI", sans-serif; background: #f4f6f5; color: #1d2825; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    code { font-family: Consolas, "SFMono-Regular", monospace; font-size: 0.92em; overflow-wrap: anywhere; }
+    header { background: #fff; border-bottom: 1px solid #dbe2de; }
+    .wrap { width: min(960px, calc(100% - 40px)); margin: auto; }
+    header .wrap { min-height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    h1 { margin: 0; font-size: 21px; font-weight: 700; }
+    h2 { margin: 0; font-size: 16px; }
+    .sub { color: #66756e; font-size: 13px; margin-top: 5px; }
+    button { border: 1px solid #175c49; background: #175c49; color: #fff; padding: 9px 14px; font: inherit; font-size: 13px; cursor: pointer; border-radius: 5px; white-space: nowrap; }
+    button:hover { background: #104636; }
+    main { padding: 32px 0 50px; }
+    .status { display: flex; justify-content: space-between; align-items: start; gap: 20px; padding-bottom: 25px; border-bottom: 1px solid #d6ded9; }
+    .status strong { display: block; font-size: 20px; }
+    .state { color: #175c49; font-size: 13px; font-weight: 700; white-space: nowrap; }
+    .message { margin: 8px 0 0; color: #52645b; font-size: 14px; line-height: 1.6; }
+    .sections { margin-top: 8px; }
+    .row { padding: 20px 0; border-bottom: 1px solid #d6ded9; }
+    .row-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .count { font-size: 15px; font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+    .track { margin-top: 12px; height: 8px; background: #dce5e0; border-radius: 5px; overflow: hidden; }
+    .fill { height: 100%; background: #278667; border-radius: 5px; transition: width .3s; }
+    .detail { margin-top: 8px; color: #65756d; font-size: 13px; line-height: 1.5; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px 28px; padding-top: 22px; }
+    .metric { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .metric-label { color: #65756d; font-size: 12px; }
+    .metric-value { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .foot { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: #65756d; line-height: 1.7; }
+    .error { color: #a13e31; }
+    @media (max-width: 600px) {
+      .wrap { width: calc(100% - 28px); }
+      header .wrap { align-items: flex-start; padding: 16px 0; flex-direction: column; }
+      .status { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <div>
+        <h1>SWTBLI 计算进度</h1>
+        <div class="sub">10.00M 节点 · 4 块 · dt=0.00165 · t_end=500 · 一个通流 t=137.6 后开始统计</div>
+      </div>
+      <button id="choose" type="button">选择算例目录 / output</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="status">
+      <div>
+        <strong id="headline">等待连接目录</strong>
+        <p class="message" id="message">请选择 case/SWTBLI-dsm-df-hybrid（含 output/ 与 run.log）或其中的 output 目录。</p>
+      </div>
+      <span class="state" id="state">未连接</span>
+    </div>
+    <div class="sections" id="sections"></div>
+    <div class="metrics" id="metrics"></div>
+    <div class="foot">
+      <span id="updated">读取时间：—</span>
+      <span>目录：<code id="dir">—</code></span>
+      <span id="connection">每 15 秒刷新；只反映目录里的文件，不代表进程实时状态。</span>
+    </div>
+  </main>
+  <script>
+    'use strict';
+    const RUN = {
+      endTime: 500,
+      dt: 0.00165,
+      kstepSave: 2000,
+      kstepShow: 500,
+      flowT: 137.6,
+      stride: 20,
+      totalKinds: 15,
+      prefix: 'SWTBLI_4blk'
+    };
+    const TOTAL_STEPS = stepsTo(RUN.endTime);
+    const FLOW_STEPS = stepsTo(RUN.flowT);
+    let directory = null;
+    let timer = null;
+    let refreshing = false;
+
+    function stepsTo(t) {
+      const ratio = t / RUN.dt;
+      return Math.ceil(ratio - 1e-9 * Math.max(1, ratio));
+    }
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    function fmtDur(sec) {
+      if (sec === null || !Number.isFinite(sec) || sec < 0) return '—';
+      const n = Math.round(sec);
+      const d = Math.floor(n / 86400);
+      const h = Math.floor((n % 86400) / 3600);
+      const m = Math.floor((n % 3600) / 60);
+      const s = n % 60;
+      const hms = String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+      return d > 0 ? d + ' 天 ' + hms : hms;
+    }
+    function fmtClock(ms) {
+      if (!Number.isFinite(ms)) return '—';
+      return new Date(ms).toLocaleString('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+      });
+    }
+    function makeRow(title, value, total, detail) {
+      const section = document.createElement('section');
+      section.className = 'row';
+      const head = document.createElement('div');
+      head.className = 'row-head';
+      const h2 = document.createElement('h2');
+      h2.textContent = title;
+      const count = document.createElement('span');
+      count.className = 'count';
+      const v = clamp(Math.round(value), 0, total);
+      count.textContent = v + ' / ' + total;
+      head.append(h2, count);
+      const track = document.createElement('div');
+      track.className = 'track';
+      track.setAttribute('role', 'progressbar');
+      track.setAttribute('aria-label', title);
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', String(total));
+      track.setAttribute('aria-valuenow', String(v));
+      const fill = document.createElement('div');
+      fill.className = 'fill';
+      fill.style.width = (100 * v / total).toFixed(2) + '%';
+      track.append(fill);
+      const note = document.createElement('div');
+      note.className = 'detail';
+      note.textContent = detail;
+      section.append(head, track, note);
+      return section;
+    }
+    function addMetric(parent, label, value) {
+      const item = document.createElement('div');
+      item.className = 'metric';
+      const l = document.createElement('span');
+      l.className = 'metric-label';
+      l.textContent = label;
+      const val = document.createElement('span');
+      val.className = 'metric-value';
+      val.textContent = value;
+      item.append(l, val);
+      parent.append(item);
+    }
+    async function listEntries(dir) {
+      const out = [];
+      try { for await (const h of dir.values()) out.push(h); } catch (e) { /* 目录读不了 */ }
+      return out;
+    }
+    function isOutputName(name) {
+      return /-istep-\d+\.npz$/.test(name) || /-slice-\d+\.(json|bin)$/.test(name)
+        || /-field\.plt$/.test(name) || /_FILEm\.npz$/.test(name);
+    }
+    async function getFileMeta(h) {
+      try { const f = await h.getFile(); return { size: f.size, mtime: f.lastModified }; }
+      catch (e) { return null; }
+    }
+    async function getSubdir(dir, name) {
+      try { const h = await dir.getDirectoryHandle(name); return h.kind === 'directory' ? h : null; }
+      catch (e) { return null; }
+    }
+    function findLogHandle(entries) {
+      let fallback = null;
+      for (const h of entries) {
+        if (h.kind !== 'file') continue;
+        if (h.name === 'run.log') return h;
+        if (!fallback && /\.log$/i.test(h.name)) fallback = h;
+      }
+      return fallback;
+    }
+    function parseLog(text) {
+      const out = { step: null, t: null, ms: null, started: false, done: false,
+        doneSteps: null, doneWall: null, error: null, lines: 0 };
+      if (!text) return out;
+      const lines = text.split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.replace(/\s+$/, '');
+        if (!line) continue;
+        out.lines++;
+        const m = line.match(/^([^:]+):\s+([-+0-9.eE]+) of \( step (\d+) \), istep_time ([-+0-9.eE]+)ms/);
+        if (m) {
+          const step = Number(m[3]);
+          if (out.step === null || step >= out.step) {
+            out.step = step;
+            out.t = Number(m[2]);
+            out.ms = Number(m[4]);
+          }
+          continue;
+        }
+        if (/^compile-time=/.test(line)) { out.started = true; continue; }
+        const d = line.match(/^done: t=([-+0-9.eE]+), steps=(\d+), wall=([-+0-9.eE]+)s/);
+        if (d) {
+          out.done = true;
+          out.doneSteps = Number(d[2]);
+          out.doneWall = Number(d[3]);
+          if (out.step === null || out.doneSteps >= out.step) { out.step = out.doneSteps; out.t = Number(d[1]); }
+          continue;
+        }
+        if (/^(init error|config error)|runtime error|RuntimeExecutionError|SetupError|ConfigError|^Traceback|^KeyboardInterrupt/.test(line)) {
+          out.error = line;
+        }
+      }
+      return out;
+    }
+    async function scanSelected(selected) {
+      const selEntries = await listEntries(selected);
+      let dataDir = selected;
+      let dataEntries = selEntries;
+      const selHas = selEntries.some(function (h) { return h.kind === 'file' && isOutputName(h.name); });
+      if (!selHas) {
+        const sub = await getSubdir(selected, 'output');
+        if (sub) { dataDir = sub; dataEntries = await listEntries(sub); }
+      }
+      const logHandle = findLogHandle(selEntries)
+        || (dataDir !== selected ? findLogHandle(dataEntries) : null);
+      const checkpoints = [];
+      const sliceHandles = [];
+      let meanMeta = null, pltMeta = null, meanName = '', pltName = '';
+      for (const h of dataEntries) {
+        if (h.kind !== 'file') continue;
+        let m;
+        if ((m = h.name.match(/^(.*)-istep-(\d+)\.npz$/))) {
+          const meta = await getFileMeta(h);
+          if (meta) checkpoints.push({ step: Number(m[2]), mtime: meta.mtime, size: meta.size });
+        } else if ((m = h.name.match(/^(.*)-slice-(\d+)\.json$/))) {
+          sliceHandles.push({ kind: Number(m[2]), handle: h });
+        } else if ((m = h.name.match(/^(.*)_FILEm\.npz$/))) {
+          const meta = await getFileMeta(h); if (meta) { meanMeta = meta; meanName = h.name; }
+        } else if (/-field\.plt$/.test(h.name)) {
+          const meta = await getFileMeta(h); if (meta) { pltMeta = meta; pltName = h.name; }
+        }
+      }
+      checkpoints.sort(function (a, b) { return a.step - b.step; });
+      sliceHandles.sort(function (a, b) { return a.kind - b.kind; });
+      let frames = null, lastSliceT = null;
+      if (sliceHandles.length) {
+        try {
+          const text = await (await sliceHandles[0].handle.getFile()).text();
+          const index = JSON.parse(text);
+          const list = index.frames || [];
+          frames = list.length;
+          lastSliceT = frames ? list[frames - 1].t : null;
+        } catch (e) { /* 索引可能暂时不可读 */ }
+      }
+      let log = parseLog('');
+      let logMeta = null;
+      if (logHandle) {
+        try {
+          const f = await logHandle.getFile();
+          logMeta = { size: f.size, mtime: f.lastModified, name: logHandle.name };
+          log = parseLog(f.size < 32 * 1024 * 1024 ? await f.text() : '');
+        } catch (e) { /* 日志可能被重写 */ }
+      }
+      return {
+        dataDirName: dataDir === selected ? selected.name : selected.name + '/' + dataDir.name,
+        hasFiles: checkpoints.length > 0 || sliceHandles.length > 0 || !!meanMeta || !!pltMeta,
+        checkpoints: checkpoints,
+        sliceKinds: sliceHandles.length,
+        frames: frames,
+        lastSliceT: lastSliceT,
+        mean: meanMeta, meanName: meanName,
+        plt: pltMeta, pltName: pltName,
+        log: log, logMeta: logMeta
+      };
+    }
+    function renderProgress(step, tNow, elapsed, ms, speedNote, etaSec, predicted, done) {
+      const sections = document.getElementById('sections');
+      sections.replaceChildren();
+      const s = Math.max(0, step);
+      const totalVal = clamp(s, 0, TOTAL_STEPS);
+      let d1 = '当前 ' + s + ' 步 / t = ' + tNow.toFixed(3) + '（' + (100 * totalVal / TOTAL_STEPS).toFixed(2) + '%）；'
+        + '已运行（估）' + fmtDur(elapsed) + '；'
+        + (ms !== null ? '速度 ' + ms.toFixed(1) + ' ms/步（' + speedNote + '）；' : '速度待估；')
+        + (done ? '已完成' : (etaSec !== null ? '剩余约 ' + fmtDur(etaSec) : '剩余时间待估'))
+        + (predicted ? '，预计完成 ' + predicted : '');
+      sections.append(makeRow('总进度（t = 500）', totalVal, TOTAL_STEPS, d1));
+      const ftVal = clamp(s, 0, FLOW_STEPS);
+      let d2;
+      if (s >= FLOW_STEPS) {
+        d2 = '已过统计起点（t=137.6）：时间平均每 ' + RUN.stride + ' 步采样，切片每 ' + RUN.stride + ' 步追加一帧。';
+      } else {
+        const left = FLOW_STEPS - s;
+        d2 = '到 t=137.6 还差 ' + left + ' 步'
+          + (ms !== null ? '，约 ' + fmtDur(left * ms / 1000) : '')
+          + '；到达后开始时间平均与切片（每 ' + RUN.stride + ' 步）。';
+      }
+      sections.append(makeRow('一个通流 · 统计开始（t = 137.6）', ftVal, FLOW_STEPS, d2));
+    }
+    function renderMetrics(scan, ms, cpMs, elapsed, predicted) {
+      const box = document.getElementById('metrics');
+      box.replaceChildren();
+      const cps = scan ? scan.checkpoints : [];
+      const lastCp = cps.length ? cps[cps.length - 1] : null;
+      const log = scan ? scan.log : null;
+      addMetric(box, '速度', ms === null ? '—' : ms.toFixed(1) + ' ms/步'
+        + (cpMs !== null ? '（检查点 ' + cpMs.toFixed(1) + '）' : ''));
+      addMetric(box, '已运行（估计）', fmtDur(elapsed));
+      addMetric(box, '预计完成时刻', log && log.done ? '已完成' : (predicted || '—'));
+      addMetric(box, '最新检查点', lastCp
+        ? 'step ' + lastCp.step + '（' + fmtClock(lastCp.mtime) + '），共 ' + cps.length + ' 个'
+        : '还没有');
+      addMetric(box, '时间平均场 _FILEm.npz', scan && scan.mean
+        ? fmtClock(scan.mean.mtime) + '（' + scan.meanName + '）'
+        : '尚未写出（统计开始后的存盘步才写）');
+      addMetric(box, '切片', scan && scan.sliceKinds
+        ? scan.sliceKinds + '/' + RUN.totalKinds + ' 种 · 帧数 ' + (scan.frames === null ? '—' : scan.frames)
+          + (scan.lastSliceT === null ? '' : '（最新 t=' + Number(scan.lastSliceT).toFixed(3) + '）')
+        : '还没有');
+      addMetric(box, '滚动 plt', scan && scan.plt
+        ? fmtClock(scan.plt.mtime) + '（' + scan.pltName + '）'
+        : '尚未写出');
+      addMetric(box, '运行日志', scan && scan.logMeta
+        ? scan.logMeta.name + '（' + log.lines + ' 行，' + fmtClock(scan.logMeta.mtime) + '）'
+        : '未找到 run.log（仅按检查点估计，每 ' + RUN.kstepSave + ' 步一次）');
+    }
+    async function refresh() {
+      if (!directory || refreshing) return;
+      refreshing = true;
+      try {
+        const scan = await scanSelected(directory);
+        const log = scan.log;
+        const cps = scan.checkpoints;
+        const lastCp = cps.length ? cps[cps.length - 1] : null;
+        let cpMs = null;
+        if (cps.length >= 2) {
+          const a = cps[cps.length - 2], b = cps[cps.length - 1];
+          if (b.step > a.step && b.mtime > a.mtime) cpMs = (b.mtime - a.mtime) / (b.step - a.step);
+        }
+        let step = -1;
+        if (log.step !== null) step = log.step;
+        if (lastCp) step = Math.max(step, lastCp.step);
+        if (log.done && log.doneSteps) step = Math.max(step, log.doneSteps);
+        let ms = null, speedNote = '';
+        if (log.done && log.doneWall && log.doneSteps) {
+          ms = 1000 * log.doneWall / log.doneSteps;
+          speedNote = 'done 行 wall/steps';
+        } else if (log.ms !== null && log.ms > 0) {
+          ms = log.ms;
+          speedNote = 'run.log istep_time';
+        } else if (cpMs !== null) {
+          ms = cpMs;
+          speedNote = '最近两个检查点';
+        }
+        let tNow = step >= 0 ? Math.min(RUN.endTime, step * RUN.dt) : 0;
+        if (log.done) tNow = RUN.endTime;
+        let elapsed = null;
+        if (ms !== null && step > 0) {
+          elapsed = cps.length >= 1
+            ? (lastCp.mtime - cps[0].mtime + cps[0].step * ms) / 1000
+            : step * ms / 1000;
+        }
+        const remaining = Math.max(0, TOTAL_STEPS - Math.max(step, 0));
+        let etaSec = null;
+        if (ms !== null) etaSec = log.done ? 0 : remaining * ms / 1000;
+        let statsEta = null;
+        if (ms !== null && step >= 0) statsEta = Math.max(0, FLOW_STEPS - step) * ms / 1000;
+        let predicted = null;
+        if (ms !== null && step >= 0 && !log.done && remaining > 0) {
+          predicted = fmtClock(Date.now() + etaSec * 1000);
+        }
+        const headlineEl = document.getElementById('headline');
+        const messageEl = document.getElementById('message');
+        const stateEl = document.getElementById('state');
+        stateEl.classList.remove('error');
+        let stateText = '等待输出';
+        if (log.error && !log.done) {
+          stateText = '运行报错';
+          stateEl.classList.add('error');
+          headlineEl.textContent = '日志里有报错行';
+          messageEl.textContent = log.error.slice(0, 260);
+        } else if (log.done) {
+          stateText = '已完成';
+          headlineEl.textContent = '计算完成：t = ' + Number(log.t).toFixed(2) + '，共 ' + log.doneSteps + ' 步';
+          messageEl.textContent = 'done 行记录已用时 ' + log.doneWall + ' s（约 ' + fmtDur(log.doneWall) + '）。';
+        } else if (step > 0) {
+          stateText = '运行中';
+          headlineEl.textContent = '已到第 ' + step + ' / ' + TOTAL_STEPS + ' 步，t = ' + tNow.toFixed(3);
+          if (ms === null) {
+            messageEl.textContent = '等待第二个检查点或 run.log 的显示行来估计速度和 ETA。';
+          } else {
+            const statsMsg = step >= FLOW_STEPS ? '已过统计起点' : '到统计起点还需 ' + fmtDur(statsEta);
+            messageEl.textContent = '速度 ' + ms.toFixed(1) + ' ms/步（' + speedNote + '）；'
+              + statsMsg + '，到结束还需 ' + fmtDur(etaSec) + '。';
+          }
+        } else if (log.started || scan.hasFiles) {
+          stateText = '已启动';
+          headlineEl.textContent = '启动 / 编译预热阶段';
+          messageEl.textContent = '已发现日志或输出文件，但还没有检查点；首次编译预热可能要几分钟。';
+        } else {
+          stateText = '等待输出';
+          headlineEl.textContent = '等待算例启动';
+          messageEl.textContent = '所选目录里还没有检查点、切片、plt 或 run.log；若已启动，编译预热期间还没有文件写出属正常。';
+        }
+        stateEl.textContent = stateText;
+        renderProgress(step, tNow, elapsed, ms, speedNote, etaSec, predicted, log.done);
+        renderMetrics(scan, ms, cpMs, elapsed, predicted);
+        document.getElementById('updated').textContent = '读取时间：' + fmtClock(Date.now());
+        document.getElementById('dir').textContent = scan.dataDirName;
+        const conn = document.getElementById('connection');
+        conn.classList.remove('error');
+        conn.textContent = scan.logMeta
+          ? '每 15 秒刷新；速度取 run.log 的 istep_time（每 ' + RUN.kstepShow + ' 步平均）。'
+          : '每 15 秒刷新；未找到 run.log，速度按检查点（每 ' + RUN.kstepSave + ' 步）估计。';
+      } catch (error) {
+        const conn = document.getElementById('connection');
+        conn.textContent = '读取失败：' + error.message;
+        conn.classList.add('error');
+      } finally {
+        refreshing = false;
+      }
+    }
+    document.getElementById('choose').addEventListener('click', async function () {
+      if (!window.showDirectoryPicker) {
+        document.getElementById('message').textContent = '当前浏览器不支持目录读取，请使用 Chrome 或 Edge 打开本页面。';
+        return;
+      }
+      try {
+        const selected = await window.showDirectoryPicker({ mode: 'read' });
+        directory = selected;
+        document.getElementById('connection').classList.remove('error');
+        await refresh();
+        clearInterval(timer);
+        timer = setInterval(refresh, 15000);
+      } catch (error) {
+        if (error.name !== 'AbortError') {
+          document.getElementById('message').textContent = '无法读取目录：' + error.message;
+        }
+      }
+    });
+    renderProgress(-1, 0, null, null, '', null, null, false);
+    renderMetrics(null, null, null, null, null);
+  </script>
+</body>
+</html>

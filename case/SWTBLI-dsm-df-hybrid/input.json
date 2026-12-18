@@ -2,6 +2,7 @@
   "case": {
     "name": "external_flow"
   },
+  "specificboundary": "incident_shock_top.py",
   "mesh": {
     "format": "cgns",
     "file": "SWTBLI_4blk.cgns"
@@ -50,11 +51,11 @@
   },
   "statistics": {
     "istride": 20,
-    "time_mean": 300
+    "time_mean": 137.6
   },
   "collection": {
     "N_coll": 15,
-    "time_coll": 300,
+    "time_coll": 137.6,
     "stridecoll": 20,
     "slices": [
       {
