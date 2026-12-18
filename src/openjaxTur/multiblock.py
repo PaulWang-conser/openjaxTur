@@ -1542,8 +1542,8 @@ class BlockKernels:
     dif_axis_map     block.dif_axis_map
     farfield         block.execution.farfield
     faces            block.faces
-    flux_scale       ``flux_scale``：多块是配置给的三元组，按 i、j、k 排列；单块是
-                     ``solver.flux_scales_for`` 按网格算的（直角网格是 None）
+    flux_scale       ``flux_scale``：按等价单块全局顶点数自动算出的三元组
+                     （:func:`_flux_scale`），按 i、j、k 排列
     zero_state_ghosts  False
     fill_state_halos   False
     ===============  ==========================================================
@@ -2388,36 +2388,30 @@ def _check_release(args) -> None:
                        "default value, and giving a value equal to the default counts as given")
 
 
-def _check_flux_scale(args, meta) -> tuple[float, float, float]:
-    """参考尺度要给出、是有限正数，并且不小于任何一块按自身尺寸算出的分量。"""
-    sources = getattr(args, "config_sources", None)
+def _flux_scale(mesh, meta) -> tuple[float, float, float]:
+    """自动算三轴分裂通量参考尺度（WENO epsilon 换算用）。
 
-    def stop(text: str) -> None:
-        raise runtime_config.ConfigError(
-            runtime_config.blame(sources, "flux_scale", text))
-
-    scale = getattr(args, "flux_scale", None)
-    if scale is None:
-        stop("a run on a CGNS mesh must give the three-axis reference scale: the product of the "
-             "other two axes' (N-1) of the global vertex count of the equivalent whole block, "
-             "100x40x40 gives 1521 3861 3861")
-    scale = tuple(float(value) for value in scale)
-    bad = [f"{value:g}" for value in scale if not np.isfinite(value) or value <= 0.0]
-    if bad:
-        stop(f"every component must be a finite positive number, got {bad}")
-    bounds = [scales_from_sizes(zone.vertex_size) for zone in meta]
-    for axis, name in enumerate(AXIS_NAMES):
-        widest = int(np.argmax([bound[axis] for bound in bounds]))
-        if scale[axis] < bounds[widest][axis]:
-            stop(f"the {name} component {scale[axis]:g} is smaller than {bounds[widest][axis]:g} "
-                 f"computed from the size of block {meta[widest].name} itself; the reference "
-                 "scale is taken from the global vertex count of the equivalent whole block, "
-                 "not from the size of one block")
-    return scale
+    等价单块的全局顶点数 ``(Ni, Nj, Nk)``：一个 zone（或 ``--cgns-zone`` 选出的一个）
+    用它自己的 ``vertex_size``；多个 zone 取网格旁记里的 ``global_vertices``。各轴尺度
+    为另外两轴 ``(N - 1)`` 的乘积，见 :func:`solver.scales_from_sizes`。
+    """
+    if len(meta) == 1:
+        dims = tuple(int(value) for value in meta[0].vertex_size)
+    else:
+        whole = _global_sizes(mesh)
+        if whole is None:
+            path = Path(mesh).with_suffix(".json")
+            raise SetupError(
+                f"the multi-block CGNS mesh needs global_vertices in its sidecar {path} "
+                "to compute flux_scale automatically (the equivalent whole-block vertex "
+                "count (Ni, Nj, Nk)); write it with the mesh generator or add it to the "
+                "sidecar JSON")
+        dims = tuple(int(value) for value in whole)
+    return tuple(float(value) for value in scales_from_sizes(dims))
 
 
-def _check_config(args, meta) -> tuple[float, float, float]:
-    """配置层面的要求：输出间隔为正，壁温为正，参考尺度有着落。"""
+def _check_config(args) -> None:
+    """配置层面的要求：输出间隔为正，壁温为正。"""
     sources = getattr(args, "config_sources", None)
     for name in ("kstep_show", "kstep_save"):
         if getattr(args, name, 0) <= 0:
@@ -2435,7 +2429,6 @@ def _check_config(args, meta) -> tuple[float, float, float]:
             "external_flow on a CGNS mesh requires the isothermal wall "
             f"boundary.wall_temperature to be greater than 0, got "
             f"{args.boundary_wall_temperature:g}"))
-    return _check_flux_scale(args, meta)
 
 
 def enter(args) -> MultiSetup | None:
@@ -2451,10 +2444,6 @@ def enter(args) -> MultiSetup | None:
     精度不在这里设置（库的调用者有自己的全局精度），挪到了 ``runner.start``。
     """
     if getattr(args, "mesh_format", None) != "cgns":
-        if getattr(args, "flux_scale", None) is not None:   # 走配置到不了这儿，留着挡内部直接调用
-            raise runtime_config.ConfigError(runtime_config.blame(
-                getattr(args, "config_sources", None), "flux_scale",
-                "only used on CGNS meshes: do not give it for a built-in mesh"))
         return None
     try:
         meta = mesh.zone_metadata(args.mesh)
@@ -2467,7 +2456,8 @@ def enter(args) -> MultiSetup | None:
     if problems:
         raise SetupError(f"the CGNS mesh failed validation: {problems[0]}")
     _check_release(args)
-    scale = _check_config(args, meta)
+    _check_config(args)
+    scale = _flux_scale(args.mesh, meta)
     try:
         topology = build_topology(
             mesh.read_cgns_zones(args.mesh, zone=getattr(args, "cgns_zone", None)))

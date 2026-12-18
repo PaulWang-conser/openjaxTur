@@ -4,7 +4,7 @@
 
 `openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
-**V1.0 版本。** 当前范围：只支持单 GPU（暂不支持多 GPU），只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。
+**V1.0.0 版本。** 当前范围：只支持单 GPU（暂不支持多 GPU），只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。
 
 ## 主要特性与优势
 
@@ -19,13 +19,15 @@
 
 ## 安装
 
-依赖：Python 3.10+、JAX（CPU 或 CUDA）、NumPy、h5py。
+依赖：Python 3.10+、JAX 0.4.30 及以上（CPU 或 CUDA）、NumPy、h5py、SciPy。求解器在 Linux 上使用 Python 3.11 与 JAX 0.4.30、0.4.38、0.10.2（CPU）验证过；标准 JAX 发行版没有 `jax.lax.fma` 时，`two-float` 路径会自动退回 Dekker 分裂。
 
 ```bash
 pip install -e .
 ```
 
 在 GPU 机器上先安装 CUDA 版 JAX（见 JAX 官方安装说明），再执行上面的命令。
+
+本 README 中的命令均使用 bash 语法。Linux 原生环境可直接运行；Windows 用户请在 WSL 中运行。
 
 ## 快速开始
 
@@ -39,7 +41,7 @@ pip install -e .
   "physics": {"Re": 635000, "Ama": 2.25, "ref_t": 169.44, "pr": 0.7, "prt": 0.9, "turbulence": "les-dsm"},
   "numerics": {
     "scheme": "WENO7", "viscous": true, "vis_order": "CD6",
-    "flux_scale": [14400, 71040, 71040], "precision_plan": "two-float"
+    "precision_plan": "two-float"
   },
   "time": {"dt": 0.00033, "end_time": 12},
   "output": {"dir": "output", "kstep_show": 500, "kstep_save": 6000}
@@ -58,9 +60,9 @@ python case/les-dsm-df-hybrid/make_plate_df_cgns.py --out case/les-dsm-df-hybrid
 python -m openjaxTur.main --config input.json
 ```
 
-程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。
+程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。每步还会检查各块内区物性（有限、rho>0、T>0）：出现 T≤0、密度非正或非有限数立即停算，把该步写成 `<前缀>-bad-istep-XXXXXXXX.npz` 后报 `runtime error (invalid state)` 退出。
 
-单 GPU 上可在 WSL 里后台启动：
+单 GPU 上可在 Linux 原生环境或 WSL 的 bash 里后台启动：
 
 ```bash
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
@@ -77,19 +79,19 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `mesh` | `format`（`cgns`）、`file`（CGNS 路径，必填） |
 | `boundary` | `wall_temperature`（必填，> 0）、`aoa`、`aoss`（度）、`farfield_band`（布尔）、`inflow`（`profile` 或 `digital_filter`）、`inflow_profile`（网格有 BCInflow 面时必填） |
 | `physics` | `Re`、`Ama`、`ref_t`（默认 288.15 K）、`pr`（0.7）、`prt`（0.9）、`turbulence`、`sst_tu`、`sst_nu_ratio`、`sa_nu_ratio` |
-| `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`flux_scale`（三轴参考尺度，必填）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
+| `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
 | `time` | `dt`（必填）、`end_time`、`restart`、`resetmean`、`restart_allow_mismatch` |
 | `output` | `dir`、`kstep_show`、`kstep_save`、`rolling_plt` |
 | `statistics` | `istride`、`time_mean` |
 | `collection` | `N_coll`、`time_coll`、`stridecoll`、`slices` |
 | `digitalfilter` | `target`、`seed`、`temperature`、`u0`、`period`、`initial` |
 
-常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--flux-scale`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
+常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
 
 ## 网格与边界约定
 
 - CGNS 网格有一个或多个 zone，每个 zone 是一个块；zone 之间的 1 对 1 连接作为接口（每个 RK 阶段交换鬼胞），支持块内周期轴。
-- `flux_scale` 是 WENO 格式 epsilon 的参考尺度：每个方向取等价单块另外两轴全局顶点数的乘积。
+- `flux_scale` 是 WENO 格式 epsilon 的参考尺度，在启动时按等价单块全局顶点数自动计算：单 zone 用自己的顶点数，多 zone 用网格旁记 `<mesh>.json` 里的 `global_vertices`，每个方向取另外两轴 `(N - 1)` 的乘积。
 - `boundary.inflow = "digital_filter"` 时必须给 `digitalfilter.target` 和 `digitalfilter.seed`，入口在 `boundary.inflow_profile` 附近脉动。
 
 ### CGNS 边条映射
@@ -153,6 +155,7 @@ final = oj.run(case, boundary=blow_suction)
 ## 输出文件
 
 - `<前缀>-istep-XXXXXXXX.npz`：检查点，含每块原始变量（rho、u、v、w、T）和元数据，`--restart` / `time.restart` 使用。
+- `<前缀>-bad-istep-XXXXXXXX.npz`：每步物性检查（T≤0 / rho≤0 / 非有限）触发时的现场快照，格式同检查点（含 `_loN`、`_mu_tN`），不占正常检查点序号。
 - `<前缀>_FILEm.npz`：时间平均场，统计有样本后在存盘步写出。
 - `<前缀>-slice-<种类号>.bin` + `.json`：配置了 `collection` 时的切片数据与索引（裸二进制追加，`np.memmap` 读取）。
 - `<前缀>-field.plt`：开启 `output.rolling_plt` 时的滚动 Tecplot 二进制输出。

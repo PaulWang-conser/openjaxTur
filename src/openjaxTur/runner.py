@@ -31,7 +31,7 @@ from .ana import invalid_point
 from .cases import physical_params
 from .errors import RuntimeExecutionError, SetupError
 from .schemes import HYBRID_SCHEME, HYBRID_THETAS
-from .solver import cfl_report, convective_cfl, flux_scales_for, largest_cfl
+from .solver import cfl_report, convective_cfl, largest_cfl
 from . import turbulentModel
 from .boundary import LAP
 

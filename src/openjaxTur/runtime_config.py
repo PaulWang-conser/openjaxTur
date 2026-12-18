@@ -88,7 +88,6 @@ _SCHEMA = {
         "theta": ("pair", "theta"),
         "vis_order": ("str", "vis_order"),
         "viscous": ("bool", "viscous"),
-        "flux_scale": ("triple", "flux_scale"),
         # 精度模式：two-float（缺省）或 fp32-exact-coeff
         "precision_plan": ("str", "precision_plan"),
         # 几何量（度量与面积系数）在设备上是否 FP64：缺省 false（全 FP32）
@@ -152,7 +151,6 @@ _CASE_SCOPE = {
     "digitalfilter.u0": {"external_flow"},
     "digitalfilter.period": {"external_flow"},
     "digitalfilter.initial": {"external_flow"},
-    "numerics.flux_scale": {"external_flow"},
 }
 
 # parameter name -> JSON key
@@ -246,14 +244,6 @@ def _check_number(value: Any, dotted: str, *, minimum: float | None = None,
     return result
 
 
-def _check_positive(value: Any, dotted: str) -> float:
-    """有限正数；0、负数和非数值都报错。"""
-    result = _check_number(value, dotted)
-    if result <= 0.0:
-        raise ConfigError(f"{dotted} must be a positive number, got {result:g}")
-    return result
-
-
 def _check_int(value: Any, dotted: str, *, minimum: int = 1) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError(f"{dotted} needs an integer, got {type(value).__name__}")
@@ -324,10 +314,6 @@ def _validate_value(kind: str, value: Any, dotted: str, directory: Path) -> Any:
         if value is None:
             return None
         return _check_number(value, dotted, minimum=1.0e-15)
-    if kind == "triple":
-        if not isinstance(value, (list, tuple)) or len(value) != 3:
-            raise ConfigError(f"{dotted} needs three numbers [SX, SY, SZ], got {value!r}")
-        return tuple(_check_positive(value[k], f"{dotted}[{k}]") for k in range(3))
     if kind == "pair":
         # 混合格式的阈值 [θ1, θ2]：两个有限数，0 ≤ θ1 ≤ θ2（相等就是两档：θ ≤ θ1 用 UP7，θ > θ1 用 WENO5）
         if not isinstance(value, (list, tuple)) or len(value) != 2:

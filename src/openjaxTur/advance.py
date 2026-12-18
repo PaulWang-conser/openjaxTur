@@ -1,6 +1,6 @@
 """推进循环：单块和多块共用的一份。
 
-判停、步长截短、计时、显示和存盘的节奏、运行期错误的包装、``done`` 行都在这里。
+判停、步长截短、计时、显示和存盘的节奏、运行期错误的包装、``done`` 行都在这里。每步还会快检内区物性（有限、rho>0、T>0）：出现非法值立即停算，把该步写成 ``<前缀>-bad-istep-XXXXXXXX.npz`` 再报错。
 开了 ``output.rolling_plt`` 时，每个保存步存完 npz 顺手写一张 ``<前缀>-field.plt``（:mod:`tecplot`）；
 配了 ``collection`` 时，到了取片的步每一种切片各写一个 npz（:mod:`slices`）。
 ``started`` 是启动函数的返回值，带着本次的 ``args``、有序的 ``blocks``、``params``、起点
@@ -73,6 +73,92 @@ def temperature_violation(count, first_flat, nj, nk):
     return stage, rest // nk
 
 
+def _state_valid(cons, lo, blocks, params):
+    """每步快检各块内区：状态全部有限、rho > 0、T > 0。全部合法返回 True。
+
+    在各块显卡上归约成布尔标量、合并后只取回一次；只查物性是否还可推进，
+    不替代存盘步的完整检查。two-float 时把高位与低位相加（lo 非 None）；
+    T 的算法同 boundary.primitive。
+    """
+    import jax.numpy as jnp
+
+    ok = None
+    for block in blocks:
+        inner = block.grid.inner()
+        q = jnp.asarray(cons[block.name][inner])
+        if lo is not None:
+            q = q + jnp.asarray(lo[block.name][inner])
+        rho = q[0]
+        rho_safe = jnp.where(rho > 0.0, rho, 1.0)
+        u = q[1] / rho_safe
+        v = q[2] / rho_safe
+        w = q[3] / rho_safe
+        temp = ((q[4] - 0.5 * rho_safe * (u * u + v * v + w * w))
+                / (rho_safe * params.Cv))
+        good = (jnp.isfinite(q).all()
+                & (rho > 0.0).all()
+                & jnp.isfinite(temp).all()
+                & (temp > 0.0).all())
+        ok = good if ok is None else (ok & good)
+    return bool(ok)
+
+
+def _save_bad_state(started, cons, lo, t, step, dt):
+    """把非法状态这一步按检查点格式写成调试 npz，返回 (路径, 首个坏点文字)。
+
+    文件名 ``<out_dir>/<prefix>-bad-istep-XXXXXXXX.npz``，不占正常检查点名、
+    不会被续算入口当成最新检查点。写全部块的原始量、two-float 的 ``_loN``、
+    湍流涡黏 ``_mu_tN`` 和 ``_meta``；附加字段算不出来时记进 meta，不拦写盘。
+    """
+    args, blocks, params = started.args, started.blocks, started.params
+    path = f"{args.out_dir}/{started.prefix}-bad-istep-{step:08d}.npz"
+    turbulence_model = (getattr(args, "turbulence", "laminar") or "laminar")
+    fields = {}
+    extra = {}
+    detail = ""
+    for index, block in enumerate(blocks):
+        inner = block.grid.inner()
+        if lo is not None:
+            hi, low = io.primitive_pair(cons[block.name][inner], params,
+                                        low=lo[block.name][inner])
+            field = np.array(hi)
+            extra[f"_lo{index}"] = np.array(low)
+        else:
+            field = np.array(io.primitive_array(cons[block.name][inner], params))
+        fields[f"b{index}"] = field
+        if not detail:
+            bad = invalid_point(field, wide=False)
+            if bad is not None:
+                detail = f"block {block.name} {bad}"
+    meta = io.checkpoint_meta(
+        args, params, t, step, dt, viscous=started.effective_viscous,
+        mesh=started.checkpoint_mesh, ni=started.checkpoint_ni,
+        identity=started.mesh_identity,
+        turbulence=io.turbulence_meta(turbulence_model))
+    meta["stop_reason"] = "invalid state: non-finite or non-positive rho/T"
+    if turbulence_model:
+        callbacks = started.mu_t_fn
+        if isinstance(callbacks, (list, tuple)):
+            callbacks = list(callbacks)
+        else:
+            callbacks = [callbacks] * len(blocks)
+        try:
+            for index, block in enumerate(blocks):
+                extra.update(turbulentModel.checkpoint_fields(
+                    index, turbulence_model, cons[block.name], block, params,
+                    mu_t_fn=callbacks[index], order=started.effective_vis_order))
+        except Exception as exc:
+            meta["turbulence_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        io.save_checkpoint(path, fields, meta, blocks=started.checkpoint_listing,
+                           extra=extra or None, atomic=True)
+    except Exception as exc:
+        raise RuntimeExecutionError(
+            "runtime error (saving bad state): "
+            f"case={args.case} step={step} t={t} dt={dt} {started.where} "
+            f"output path={path} original exception={type(exc).__name__}: {exc}") from exc
+    return path, detail
+
 def run(started: StartedRun, converted_sink=None):
     """推进循环，每算完一步交出 ``(step, t, cons)``。
 
@@ -127,6 +213,15 @@ def run(started: StartedRun, converted_sink=None):
                     f"{where} stage")
         t += dt
         step += 1
+        if not _state_valid(cons, lo, blocks, params):
+            path, detail = _save_bad_state(started, cons, lo, t, step, dt)
+            print(f"invalid state at step {step} t={t:.6f}: "
+                  f"{detail or 'non-finite or non-positive rho/T'}; saved {path}")
+            raise RuntimeExecutionError(
+                "runtime error (invalid state): "
+                f"case={args.case} step={step} t={t} dt={dt} {started.where}; "
+                f"{detail or 'non-finite or non-positive rho/T'}; "
+                f"bad state saved to {path}")
         if step % args.kstep_show == 0:
             # 先等这一步在显卡上真算完再取时间：不然排着的活记到下一段头上，前一段显示的偏小
             jax.block_until_ready(cons)

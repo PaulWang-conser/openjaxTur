@@ -240,7 +240,23 @@ Fluent 的壁面网格是几何加密的：第一层可能 `1e-7 m`，上一层 
 
 ## 7. 运行
 
+Linux / macOS（bash）：
+
 ```bash
+python -m openjaxTur.utils.digital_filter.make_target \
+  --mesh   /path/to/inlet.cgns \
+  --zone   "block-1" \
+  --fluent /path/to/inlet-profile.csv \
+  --mach 2.28 --t-inf 288.15 --p-inf 101325 \
+  --y-factor 1 --l-ref 1 \
+  --cf 0.0021 \
+  --out /path/to/target.dat \
+  --mean-out /path/to/flow1d-inlet.dat
+```
+
+Windows（PowerShell，反引号续行）：
+
+```powershell
 python -m openjaxTur.utils.digital_filter.make_target `
   --mesh   "D:\...\inlet.cgns" `
   --zone   "block-1" `

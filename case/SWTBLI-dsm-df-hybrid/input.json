@@ -1,0 +1,194 @@
+{
+  "case": {
+    "name": "external_flow"
+  },
+  "specificboundary": "incident_shock_top.py",
+  "mesh": {
+    "format": "cgns",
+    "file": "SWTBLI_4blk.cgns"
+  },
+  "boundary": {
+    "wall_temperature": 1.9,
+    "aoa": 0,
+    "aoss": 0,
+    "inflow": "digital_filter",
+    "inflow_profile": "SWTBLI_inlet.dat"
+  },
+  "physics": {
+    "Re": 25000,
+    "Ama": 2.25,
+    "ref_t": 169.44,
+    "pr": 0.7,
+    "prt": 0.9,
+    "turbulence": "les-dsm"
+  },
+  "numerics": {
+    "scheme": "WENO7",
+    "viscous": true,
+    "vis_order": "CD6",
+    "precision_plan": "two-float",
+    "compile_cache": true
+  },
+  "digitalfilter": {
+    "target": "SWTBLI_target.dat",
+    "seed": 20261218,
+    "temperature": 0,
+    "u0": 1
+  },
+  "time": {
+    "dt": 0.00165,
+    "end_time": 500
+  },
+  "output": {
+    "dir": "output",
+    "kstep_show": 500,
+    "kstep_save": 2000,
+    "rolling_plt": true
+  },
+  "statistics": {
+    "istride": 20,
+    "time_mean": 137.6
+  },
+  "collection": {
+    "N_coll": 15,
+    "time_coll": 137.6,
+    "stridecoll": 20,
+    "slices": [
+      {
+        "iblk": 0,
+        "ib": 1,
+        "ie": 235,
+        "jb": 1,
+        "je": 1,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 1,
+        "ib": 1,
+        "ie": 237,
+        "jb": 1,
+        "je": 1,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 2,
+        "ib": 1,
+        "ie": 236,
+        "jb": 1,
+        "je": 1,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 3,
+        "ib": 1,
+        "ie": 237,
+        "jb": 1,
+        "je": 1,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 0,
+        "ib": 1,
+        "ie": 235,
+        "jb": 85,
+        "je": 85,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 1,
+        "ib": 1,
+        "ie": 237,
+        "jb": 85,
+        "je": 85,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 2,
+        "ib": 1,
+        "ie": 236,
+        "jb": 85,
+        "je": 85,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 3,
+        "ib": 1,
+        "ie": 237,
+        "jb": 85,
+        "je": 85,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 0,
+        "ib": 168,
+        "ie": 168,
+        "jb": 1,
+        "je": 131,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 1,
+        "ib": 75,
+        "ie": 75,
+        "jb": 1,
+        "je": 131,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 2,
+        "ib": 132,
+        "ie": 132,
+        "jb": 1,
+        "je": 131,
+        "kb": 1,
+        "ke": 81
+      },
+      {
+        "iblk": 0,
+        "ib": 1,
+        "ie": 235,
+        "jb": 1,
+        "je": 131,
+        "kb": 41,
+        "ke": 41
+      },
+      {
+        "iblk": 1,
+        "ib": 1,
+        "ie": 237,
+        "jb": 1,
+        "je": 131,
+        "kb": 41,
+        "ke": 41
+      },
+      {
+        "iblk": 2,
+        "ib": 1,
+        "ie": 236,
+        "jb": 1,
+        "je": 131,
+        "kb": 41,
+        "ke": 41
+      },
+      {
+        "iblk": 3,
+        "ib": 1,
+        "ie": 237,
+        "jb": 1,
+        "je": 131,
+        "kb": 41,
+        "ke": 41
+      }
+    ]
+  }
+}

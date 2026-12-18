@@ -53,8 +53,8 @@ def load(config, zone=None):
     不用另存文件。字典里的相对路径按当前目录解析（文件按文件所在的目录）。
 
     CGNS 网格（一个 zone 或多个）都走同一个入口（:func:`runner.select_mesh`）：放行校验和拓扑
-    校验与命令行同一套，都只认 ``external_flow``，都要给参考尺度（``numerics.flux_scale``）和 JSON
-    里的壁温；``case.setup`` 里带着拓扑。只算其中一个 zone 时给 ``zone``：只读名字对得上的那一个，
+    校验与命令行同一套，都只认 ``external_flow``，都要有 JSON 里的壁温；通量参考尺度在启动时
+    按网格自动算出，``case.setup`` 里带着拓扑和它。只算其中一个 zone 时给 ``zone``：只读名字对得上的那一个，
     按一块的网格走。配置有错时抛 ``ConfigError`` 或 ``SetupError``，消息和命令行的一样，带出处。
     """
     if isinstance(config, (str, os.PathLike)):
