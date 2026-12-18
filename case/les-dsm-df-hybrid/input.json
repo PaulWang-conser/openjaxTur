@@ -1,0 +1,95 @@
+{
+  "case": {
+    "name": "external_flow"
+  },
+  "mesh": {
+    "format": "cgns",
+    "file": "plate_df_4blk.cgns"
+  },
+  "boundary": {
+    "aoa": 0,
+    "aoss": 0,
+    "wall_temperature": 1.9,
+    "farfield_band": true,
+    "inflow": "digital_filter",
+    "inflow_profile": "plate_inlet.dat"
+  },
+  "digitalfilter": {
+    "target": "plate_target.dat",
+    "seed": 20261217,
+    "temperature": 1,
+    "u0": 1,
+    "initial": 0
+  },
+  "physics": {
+    "Re": 635000,
+    "Ama": 2.25,
+    "ref_t": 169.44,
+    "pr": 0.7,
+    "prt": 0.9,
+    "turbulence": "les-dsm"
+  },
+  "numerics": {
+    "scheme": "hybrid-up7w7w5JAM",
+    "theta": [
+      0.02,
+      0.1
+    ],
+    "viscous": true,
+    "vis_order": "CD6",
+    "flux_scale": [
+      14400,
+      71040,
+      71040
+    ],
+    "precision_plan": "two-float",
+    "compile_cache": true
+  },
+  "time": {
+    "dt": 0.000165,
+    "end_time": 12
+  },
+  "statistics": {
+    "istride": 20,
+    "time_mean": 6
+  },
+  "output": {
+    "dir": "output",
+    "kstep_show": 500,
+    "kstep_save": 6000
+  },
+  "collection": {
+    "N_coll": 3,
+    "time_coll": 6,
+    "stridecoll": 40,
+    "slices": [
+      {
+        "iblk": 2,
+        "ib": 94,
+        "ie": 94,
+        "jb": 1,
+        "je": 121,
+        "kb": 1,
+        "ke": 121
+      },
+      {
+        "iblk": 3,
+        "ib": 4,
+        "ie": 4,
+        "jb": 1,
+        "je": 121,
+        "kb": 1,
+        "ke": 121
+      },
+      {
+        "iblk": 3,
+        "ib": 62,
+        "ie": 62,
+        "jb": 1,
+        "je": 121,
+        "kb": 1,
+        "ke": 121
+      }
+    ]
+  }
+}

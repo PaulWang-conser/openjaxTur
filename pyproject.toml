@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openjaxTur"
+version = "0.1.0"
+description = "JAX finite-difference solver for compressible Navier-Stokes on structured CGNS meshes"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "jax>=0.4.30",
+    "h5py>=3.8",
+    "scipy>=1.10",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["openjaxTur*"]
+
+[tool.setuptools.package-data]
+"openjaxTur.special_boundaries" = ["*.py"]
