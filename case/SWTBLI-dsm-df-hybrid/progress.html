@@ -177,7 +177,7 @@
     }
     function parseLog(text) {
       const out = { step: null, t: null, ms: null, started: false, done: false,
-        doneSteps: null, doneWall: null, error: null, lines: 0 };
+        doneSteps: null, doneWall: null, divergedStep: null, error: null, lines: 0 };
       if (!text) return out;
       const lines = text.split(/\r?\n/);
       for (const raw of lines) {
@@ -187,6 +187,7 @@
         const m = line.match(/^([^:]+):\s+([-+0-9.eE]+) of \( step (\d+) \), istep_time ([-+0-9.eE]+)ms/);
         if (m) {
           const step = Number(m[3]);
+          if (out.divergedStep === null && /nan = True/.test(line)) out.divergedStep = step;
           if (out.step === null || step >= out.step) {
             out.step = step;
             out.t = Number(m[2]);
@@ -370,7 +371,12 @@
         const stateEl = document.getElementById('state');
         stateEl.classList.remove('error');
         let stateText = '等待输出';
-        if (log.error && !log.done) {
+        if (log.divergedStep !== null && !log.done) {
+          stateText = '计算发散';
+          stateEl.classList.add('error');
+          headlineEl.textContent = '第 ' + log.divergedStep + ' 步诊断出现 nan = True';
+          messageEl.textContent = 'avg(rho*E) = nan，流场已失效；需要停止计算并检查格式/时间步。';
+        } else if (log.error && !log.done) {
           stateText = '运行报错';
           stateEl.classList.add('error');
           headlineEl.textContent = '日志里有报错行';
