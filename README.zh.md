@@ -71,12 +71,13 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 
 ### 多 GPU 运行
 
-对于多块网格，如果 JAX 能看到多张设备，第 `i` 块会分到第 `i % N` 张可见设备（轮询分配）。启动信息会打印分配表，例如 `device-map=Zone1->gpu:0, Zone2->gpu:1, ...`。块间鬼胞交换使用小规模设备间拷贝；单设备或单块网格仍走原来的单 jit 交换路径。
+对于多块网格且 JAX 能看到多张设备时，各块自动分到可见 GPU 上：邻近块尽量留在同一张卡，各卡负载尽量均匀。分配最小化跨卡接口权重（接口点数），并约束最大/平均负载比不超过 1.2（链状排布的块切成连续几段）。每块的状态、two-float 低位、度量/面积系数、数字滤波入口和统计累加和都留在自己的设备上；块间鬼胞用逐接口 gather/scatter jit 加 `jax.device_put` 跨卡拷贝。单块和单设备运行仍走原来的单 jit 路径。
 
-- 启动 Python 前通过 `CUDA_VISIBLE_DEVICES` 控制使用的 GPU，例如 `CUDA_VISIBLE_DEVICES=0,1`；只留一张卡可见时仍走单卡路径。
+- 启动信息会打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=50.0%, ...` 和 `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`。
+- 启动 Python 前可用 `CUDA_VISIBLE_DEVICES` 控制设备，或在 `input.json` 的可选 `parallel` 组里指定：`parallel.gpus` 是可用可见设备下标（缺省为全部可见设备），`parallel.assign` 是 `"auto"`（缺省）、按 zone 顺序的设备下标列表（如 `[0, 0, 1, 1]`）或块名到设备下标的对象（如 `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`）；手动给的下标必须落在 `parallel.gpus` 里（给了这个键时）。只用一张设备、单块网格或 `parallel` 只选一张卡时仍走单 jit 交换路径。
 - 每个块必须能放进一张 GPU：单 zone 内部不做区域分解。
 - 建议设置 `XLA_PYTHON_CLIENT_PREALLOCATE=false`，让每张可见 GPU 按需分配显存，而不是启动时预先占用一大块。
-- 多卡结果与相同网格和配置的单设备运行逐位一致。
+- 连续推进时多卡结果与相同网格和配置的单设备运行逐位一致；从检查点续算的结果在舍入误差内一致。
 
 ## 配置参考
 
@@ -94,6 +95,7 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `statistics` | `istride`、`time_mean` |
 | `collection` | `N_coll`、`time_coll`、`stridecoll`、`slices` |
 | `digitalfilter` | `target`、`seed`、`temperature`、`u0`、`period`、`initial` |
+| `parallel` | `gpus`（可见设备下标，缺省全部可见设备）、`assign`（`"auto"`、按 zone 顺序的设备下标列表，或块名到下标的对象） |
 
 常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
 

@@ -334,9 +334,9 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
         else:
             inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
         started = replace(started, inlet=inlet)
-        digital_block = next(block for block in started.blocks
-                             if block.execution.digital is not None)
-        if digital_block.device is not None:
+        digital_block = next((block for block in started.blocks
+                              if block.execution.digital is not None), None)
+        if digital_block is not None and digital_block.device is not None:
             inlet = jax.tree_util.tree_map(
                 lambda value: jax.device_put(value, digital_block.device), inlet)
             started = replace(started, inlet=inlet)
@@ -570,10 +570,21 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         f"case={args.case} blocks={len(built.blocks)}",
         f"{_scheme_text(args)} viscous={vis_order is not None} precision={config.precision_name()}",
         f"flux_scale={tuple(setup.flux_scale)}"]
+    info = getattr(built, "parallel_info", None) or {}
     if any(block.device is not None for block in built.blocks):
         lines.append("device-map=" + ", ".join(
             f"{block.name}->{block.device.platform}:{block.device.id}"
             for block in built.blocks))
+        totals = info.get("totals") or {}
+        total = sum(totals.values())
+        if total:
+            lines.append("device-load=" + ", ".join(
+                f"gpu:{index}={100.0 * load / total:.1f}%"
+                for index, load in sorted(totals.items())))
+        lines.append(
+            f"parallel=assign={info.get('mode')} gpus={list(info.get('usable', []))} "
+            f"cut-interfaces={info.get('cut_interfaces', 0)} "
+            f"cut-points={info.get('cut_points', 0)}")
     if vis_order is not None:
         lines.append(f"vis-order={args.vis_order} Re={params.Re} Ama={params.Ama} "
                      f"Ref_T={params.Ref_T} Pr={params.Pr}")

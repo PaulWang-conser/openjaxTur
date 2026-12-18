@@ -135,6 +135,12 @@ _SCHEMA = {
         "period": ("number", "digitalfilter_period"),        # 展向周期的物理长度，可选，必须大于 0
         "initial": ("number", "digitalfilter_initial"),      # 初场扰动的幅度系数，缺省 0.0（不叠）
     },
+    # 多 GPU（块级并行）：用哪几张可见设备（缺省全部）和块到设备的分配
+    # （自动 / 按 zone 顺序的列表 / 块名→设备下标的对象）。块名和可见设备数到装配时核。
+    "parallel": {
+        "gpus": ("gpus", "parallel_gpus"),           # 可见设备下标列表，如 [0, 1]
+        "assign": ("assign", "parallel_assign"),     # "auto"、[0, 0, 1, 1] 或 {"Zone1": 0, ...}
+    },
 }
 
 # Fields only apply to the listed case; any other case is an error to avoid silent ignores.
@@ -327,6 +333,55 @@ def _validate_value(kind: str, value: Any, dotted: str, directory: Path) -> Any:
         if not isinstance(value, list):
             raise ConfigError(f"{dotted} needs a list with one object per slice, got {type(value).__name__}")
         return tuple(_check_slice(item, f"{dotted}[{index}]") for index, item in enumerate(value))
+    if kind == "gpus":
+        # 可用设备：可见设备下标列表，非负、不重复、至少一个；上界（设备数）到装配时核
+        if not isinstance(value, (list, tuple)):
+            raise ConfigError(f"{dotted} needs a list of device indices such as [0, 1], "
+                              f"got {type(value).__name__}")
+        if not value:
+            raise ConfigError(f"{dotted} needs at least one device index")
+        out = []
+        for index, item in enumerate(value):
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise ConfigError(
+                    f"{dotted}[{index}] needs a non-negative integer, got {item!r}")
+            out.append(int(item))
+        if len(set(out)) != len(out):
+            raise ConfigError(f"{dotted} lists a device more than once: {value!r}")
+        return tuple(out)
+    if kind == "assign":
+        # 块到设备："auto"、按 zone 顺序的设备列表、或块名→设备下标的对象
+        if isinstance(value, str):
+            if value != "auto":
+                raise ConfigError(
+                    f'{dotted} needs "auto", a list [dev0, dev1, ...] in zone order or an '
+                    f'object {{"Zone1": dev, ...}}, got {value!r}')
+            return "auto"
+        if isinstance(value, (list, tuple)):
+            if not value:
+                raise ConfigError(f"{dotted} needs at least one device index")
+            out = []
+            for index, item in enumerate(value):
+                if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                    raise ConfigError(
+                        f"{dotted}[{index}] needs a non-negative integer, got {item!r}")
+                out.append(int(item))
+            return tuple(out)
+        if isinstance(value, dict):
+            if not value:
+                raise ConfigError(f"{dotted} needs at least one block entry")
+            out = {}
+            for key, item in value.items():
+                if not isinstance(key, str) or not key:
+                    raise ConfigError(f"{dotted} keys must be block (zone) names, got {key!r}")
+                if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                    raise ConfigError(
+                        f"{dotted}.{key} needs a non-negative integer, got {item!r}")
+                out[key] = int(item)
+            return out
+        raise ConfigError(
+            f'{dotted} needs "auto", a list of device indices or an object mapping zone '
+            f"names to device indices, got {type(value).__name__}")
     raise AssertionError(f"unimplemented field type {kind}")
 
 
@@ -498,6 +553,19 @@ def _semantic_checks(values: dict[str, Any], sources: dict[str, str],
             raise ConfigError(blame(
                 sources, _key,
                 f"{_label} must be a positive number, got {values[_key]:g}"))
+
+    # 多 GPU：手动分配的设备下标必须落在 parallel.gpus 里（gpus 没给时按全部可见设备，
+    # 上界到装配时核）
+    if "parallel_assign" in values and values["parallel_assign"] != "auto":
+        assign = values["parallel_assign"]
+        used = sorted(set(assign.values() if isinstance(assign, dict) else assign))
+        if "parallel_gpus" in values:
+            outside = [value for value in used if value not in values["parallel_gpus"]]
+            if outside:
+                raise ConfigError(blame(
+                    sources, "parallel_assign",
+                    f"parallel.assign uses device index(es) {outside} that are not in "
+                    f"parallel.gpus {list(values['parallel_gpus'])}"))
 
 
 def load_config(path: str | os.PathLike[str],

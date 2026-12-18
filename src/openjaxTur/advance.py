@@ -76,13 +76,13 @@ def temperature_violation(count, first_flat, nj, nk):
 def _state_valid(cons, lo, blocks, params):
     """每步快检各块内区：状态全部有限、rho > 0、T > 0。全部合法返回 True。
 
-    在各块显卡上归约成布尔标量、合并后只取回一次；只查物性是否还可推进，
+    各块在自己的设备上归约成布尔标量、逐块取回主机再合并（多卡时各块设备不同，不能把
+    不同设备上的布尔量直接相与）；只查物性是否还可推进，
     不替代存盘步的完整检查。two-float 时把高位与低位相加（lo 非 None）；
     T 的算法同 boundary.primitive。
     """
     import jax.numpy as jnp
 
-    ok = None
     for block in blocks:
         inner = block.grid.inner()
         q = jnp.asarray(cons[block.name][inner])
@@ -99,8 +99,9 @@ def _state_valid(cons, lo, blocks, params):
                 & (rho > 0.0).all()
                 & jnp.isfinite(temp).all()
                 & (temp > 0.0).all())
-        ok = good if ok is None else (ok & good)
-    return bool(ok)
+        if not bool(good):
+            return False
+    return True
 
 
 def _save_bad_state(started, cons, lo, t, step, dt):

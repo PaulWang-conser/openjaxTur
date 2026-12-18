@@ -242,3 +242,28 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
 | `src/openjaxTur/runner.py:221` | `_pair_multi`（two-float 多块步进） |
 | `src/openjaxTur/runtime_config.py:48` | `_SCHEMA`（配置字段定义） |
 | `src/openjaxTur/digitalfilter.py:130` / `737` | `Inlet` / `advance_compiled` |
+
+## 9. 实现状态（feat/multigpu）
+
+按本笔记的方案在 `feat/multigpu` 分支实现，并合入 ouyangjiahong26 的 PR #6（块级多卡运行时）。
+
+- 配置：`parallel.gpus`（可见设备下标，缺省全部可见设备）、`parallel.assign`（缺省 `"auto"`；
+  按 zone 顺序的设备下标列表；块名→设备下标的对象）。手动下标必须在 `parallel.gpus` 里。
+  单块网格给 `parallel.*` 报错；只用到默认设备 0（单卡，或 `parallel` 只选设备 0）时仍走原来的
+  单 jit 路径；选到的单张设备不是 0 时仍放在那张卡上，全部块同卡时交换仍用单 jit。
+- 自动分配（`src/openjaxTur/device_assign.py`）：块负载 `(ni-1)(nj-1)(nk-1)`，接口边权取
+  接口点数；按 `(均衡违约, 跨卡权重, 最大-最小负载差)` 字典序最小，均衡上限 `max/mean <= 1.2`；
+  邻接顺序（度最小的块起步 BFS，邻块按权重降序）上 DP 连续切分 + 块移动/交换局部优化；块数
+  不超过卡数时一块一卡。链状 4 块平板：2 卡得 `Zone1,Zone2 | Zone3,Zone4`（1 个跨卡接口），
+  4 卡一块一卡。
+- 设备放置：初场 `cons0` 在 `jax.default_device(块设备)` 下分配；每块状态、two-float lo、
+  度量/面积（缓存键带设备）、DF 入口状态与均值、统计累加和（含续算读回）都在自己的设备上；
+  每块 jit 只以本块设备数组为输入；跨卡鬼胞逐接口 gather/scatter + `device_put`。
+  `advance._state_valid` 改为每块各自归约、主机合并（原实现把各块布尔量直接 `&`，多卡下会碰
+  不同设备）。
+- 启动打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=..%...`、
+  `parallel=assign=auto gpus=[..] cut-interfaces=.. cut-points=..`。
+- 本地验证（4 个 CPU 设备：`JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4`，
+  4 块小块网格 2 步、two-float、WENO7+CD6）：单设备 / 2 设备（自动 2|2）/ 4 设备（一块一卡）/
+  手动词典分配，检查点 `b0..b3` 和 `_lo0..3` 全部逐位一致。真 4 卡上的每卡显存与性能待有卡
+  节点验证。

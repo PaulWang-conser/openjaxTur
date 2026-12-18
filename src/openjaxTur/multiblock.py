@@ -44,7 +44,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import boundary, config, digitalfilter, inflow, mesh, runtime_config
+from . import boundary, config, device_assign, digitalfilter, inflow, mesh, runtime_config
 from .axes import AXIS_NAMES, SIDES, side_axis
 from .boundary import LAP, NVARS, PERIODIC, WALL, MeshInfo
 from .cases import (check_inlet_profile, external_flow_faces, free_stream,
@@ -584,6 +584,8 @@ class BlockSet:
     # 各块设备上的度量和面积系数（:func:`_device_metrics`、:func:`_device_area`），按块名
     # 缓存，第一次编译时才建；无粘、黏性通量、散度的内层 jit 共用同一份
     device: dict = field(default_factory=dict, compare=False, repr=False)
+    # 多 GPU 分配的摘要（:func:`device_assign.assign_blocks` 的 info）；单设备是 {"mode": "single"}
+    parallel_info: dict = field(default_factory=dict, compare=False, repr=False)
 
     def __getitem__(self, name: str) -> Block:
         for block in self.blocks:
@@ -1121,6 +1123,34 @@ def _inlet_rows(args, topology, inlets, params, windows) -> dict[str, np.ndarray
     return rows
 
 
+def _block_devices(topology, args):
+    """每块的设备（``Block.device``）和分配摘要，见 :mod:`device_assign`。
+
+    单块网格不启用多设备（显式给 ``parallel.gpus`` / ``parallel.assign`` 报错）。多块时按
+    ``parallel.gpus`` / ``parallel.assign`` 分配（缺省自动用全部可见设备）。只用到默认设备 0
+    时返回 ``(None, info)``，走原来的单设备路径（``Block.device`` 是 None）；否则返回每块的
+    设备对象列表。
+    """
+    zones = topology.zones
+    gpus = getattr(args, "parallel_gpus", None)
+    assign = getattr(args, "parallel_assign", None)
+    if len(zones) == 1:
+        if gpus is not None or assign not in (None, "auto"):
+            raise SetupError(
+                "parallel.gpus / parallel.assign only apply to a mesh with more than one "
+                "block; a single-zone mesh always runs on one device")
+        return None, {"mode": "single"}
+    visible = list(jax.local_devices())
+    interfaces = [(it.zone, it.donor_zone, it.points, it.kind) for it in topology.interfaces]
+    chosen, info = device_assign.assign_blocks(
+        [zone.name for zone in zones], [zone.vertex_size for zone in zones],
+        interfaces, len(visible), gpus=gpus, assign=assign)
+    unique = sorted(set(chosen))
+    if len(unique) == 1 and unique[0] == 0:
+        return None, info
+    return [visible[index] for index in chosen], info
+
+
 def build_blocks(topology, args, whole=None) -> BlockSet:
     """把校验过的拓扑变成可计算的块。
 
@@ -1205,10 +1235,9 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
                 metrics[table.interface.donor_zone][key][tuple(table.sources)])
 
     blocks = []
-    local_devices = jax.local_devices()
-    multi_device = len(topology.zones) > 1 and len(local_devices) > 1
+    block_devices, parallel_info = _block_devices(topology, args)
     for number, zone in enumerate(topology.zones):
-        block_device = local_devices[number % len(local_devices)] if multi_device else None
+        block_device = None if block_devices is None else block_devices[number]
         grid = Grid(*zone.vertex_size, nvars=_zone_nvars(zone),
                 turbulence=_zone_model(zone))
         faces = []
@@ -1235,8 +1264,14 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
         # 初场：5 个 Euler 分量取来流；带输运方程的模型再补第 6/7 行（SA 的
         # ρν̃、SST 的 ρk/ρω）。不补的话那几行是 0，SST 的 mu_t = ρk/ω 恒为 0、
         # 输运方程从零起步，与内置网格（cases._pad_transport）的口径不一致。
-        initial = _pad_block_transport(grid, stream, params,
-                                        coords.get(zone.name))
+        if block_device is None:
+            initial = _pad_block_transport(grid, stream, params,
+                                           coords.get(zone.name))
+        else:
+            # 初场直接落在本块的设备上，不在默认设备上再留一份
+            with jax.default_device(block_device):
+                initial = _pad_block_transport(grid, stream, params,
+                                               coords.get(zone.name))
         blocks.append(Block(
             name=zone.name, grid=grid, dxs=(1.0, 1.0, 1.0), axes=(0, 1, 2),
             coords=MappingProxyType(coords[zone.name]),
@@ -1247,7 +1282,8 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
             viscous_dtype=initial.dtype if len(topology.zones) == 1 else None,
             device=block_device))
     return BlockSet(blocks=tuple(blocks), tables=tables, gamma=params.gamma,
-                    theta_tables=_interface_tables(topology, np.array([1]), "theta table"))
+                    theta_tables=_interface_tables(topology, np.array([1]), "theta table"),
+                    parallel_info=parallel_info)
 
 
 def _face_kinds(topology, name) -> dict:
@@ -1951,7 +1987,9 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
         q1d = q2d = q3d = None
     where = {block.name: n for n, block in enumerate(built.blocks)}
     devices = [getattr(block, "device", None) for block in built.blocks]
-    multi_device = any(device is not None for device in devices)
+    # 多块落在不止一张设备上才走逐接口交换；全部在同一个设备（包括显式指定的单张卡）
+    # 仍用整轮一个 jit，和原来的单设备路径一致
+    multi_device = len({(d.platform, d.id) for d in devices if d is not None}) > 1
 
     def mover(plan):
         """把一组 (接收块号, 供体块号, 槽下标, 源下标) 编成一个函数：每条写入从供体的

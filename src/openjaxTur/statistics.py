@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -175,5 +176,11 @@ def restore(path, blocks, acc: Accumulator, sources=None) -> Accumulator:
         if not np.isfinite(total).all():
             refuse(f"the time average of block {index} in the restart checkpoint holds non-finite "
                    "values")
-    return Accumulator(sums={index: np.asarray(total, dtype=np.float32) for index, total in enumerate(sums)},
-                      samples=info["samples"], first_t=info["first_t"], last_t=info["last_t"])
+    placed = {}
+    for index, total in enumerate(sums):
+        array = np.asarray(total, dtype=np.float32)
+        device = getattr(blocks[index], "device", None)
+        # 多卡：读回的累加和直接放到这一块自己的设备上，第一次累加不用跨设备
+        placed[index] = array if device is None else jax.device_put(array, device)
+    return Accumulator(sums=placed, samples=info["samples"],
+                       first_t=info["first_t"], last_t=info["last_t"])
