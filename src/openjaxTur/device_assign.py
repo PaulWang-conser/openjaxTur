@@ -191,6 +191,8 @@ def assign_blocks(names, sizes, interfaces, visible_count, gpus=None, assign=Non
         raise SetupError(f"parallel.gpus lists a device more than once: {usable}")
     if assign is None:
         assign = "auto"
+    loads = block_loads(sizes)
+    edges = _edges(names, interfaces)
     if isinstance(assign, str):
         if assign != "auto":
             raise SetupError(
@@ -201,8 +203,6 @@ def assign_blocks(names, sizes, interfaces, visible_count, gpus=None, assign=Non
         elif n <= len(usable):
             chosen = [usable[index] for index in range(n)]
         else:
-            loads = block_loads(sizes)
-            edges = _edges(names, interfaces)
             relative = _auto_assign(n, loads, edges, len(usable))
             chosen = [usable[index] for index in relative]
     else:
@@ -231,8 +231,6 @@ def assign_blocks(names, sizes, interfaces, visible_count, gpus=None, assign=Non
                 raise SetupError(
                     f"parallel.assign gives block {name!r} device {value}, which is not in "
                     f"parallel.gpus {usable}")
-    loads = block_loads(sizes)
-    edges = _edges(names, interfaces)
     totals = {}
     for value, load in zip(chosen, loads):
         totals[value] = totals.get(value, 0) + load
@@ -241,6 +239,6 @@ def assign_blocks(names, sizes, interfaces, visible_count, gpus=None, assign=Non
     cut_interfaces = sum(
         1 for zone, donor, _points, kind in interfaces
         if kind == "cut" and chosen[index[zone]] != chosen[index[donor]])
-    info = {"mode": mode, "usable": usable, "chosen": chosen, "loads": loads,
-            "totals": totals, "cut_points": cut_points, "cut_interfaces": cut_interfaces}
+    info = {"mode": mode, "usable": usable, "totals": totals,
+            "cut_points": cut_points, "cut_interfaces": cut_interfaces}
     return chosen, info

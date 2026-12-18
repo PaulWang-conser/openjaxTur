@@ -21,26 +21,26 @@
     （`zone`、`donor_zone`、`points` 等）；块间邻接图可直接从 `Topology.interfaces` 得到。
   - `Block`（`multiblock.py:532`）：每块持有 `grid`、`coords`、`metrics`、`faces`、
     `execution`、`cons0` 等。
-  - `Exchange`（`multiblock.py:510`）与 `exchange()`（`multiblock.py:1443`）：接口鬼胞
+  - `Exchange`（`multiblock.py:510`）与 `exchange()`（`multiblock.py:1497`）：接口鬼胞
     交换表，`slots`/`sources` 是 (3, N) 下标；守恒量、`Ev`、θ 共用。
-  - `BlockKernels`（`multiblock.py:1519`）：按块编译的 `prepare`、`rhs`、`flux`、
+  - `BlockKernels`（`multiblock.py:1580`）：按块编译的 `prepare`、`rhs`、`flux`、
     `divergence_sum`、`q1d/q2d/q3d`，以及跨全部块的 `swap`、`sync`、`theta_nodes`
-    （`_plain_kernels` 里的 `mover`，`multiblock.py:1911`）。
-  - `solve_step()`（`multiblock.py:1991`）：宿主端逐阶段调度：各块 prepare → 全块交换
+    （`_plain_kernels` 里的 `mover`，`multiblock.py:2002`）。
+  - `solve_step()`（`multiblock.py:2198`）：宿主端逐阶段调度：各块 prepare → 全块交换
     守恒量鬼胞 → 各块无粘 RHS → （粘性）各块 flux → 全块交换 Ev → 各块散度并累加 →
     湍流/源项 → RK 组合。多块正式推进走这条宿主端路径（`lean=True`）。
-  - `whole_step()`（`multiblock.py:2198`）：只有单块（无接口）时把整个 `solve_step`
+  - `whole_step()`（`multiblock.py:2407`）：只有单块（无接口）时把整个 `solve_step`
     编成一个 jit。
-  - `_device_metrics()` / `_device_area()`（`multiblock.py:1736` / `1754`）：
+  - `_device_metrics()` / `_device_area()`（`multiblock.py:1820` / `1839`）：
     `jnp.asarray(...)` 放一份度量/面积到默认设备并缓存在 `built.device`（缓存键目前没有设备）。
 - `runner.py`：
-  - `_start_multi()`（`runner.py:490`）：装配块、挂回调、编译、构造 `StartedRun`；
-    单块走 `whole_step`，多块走 `solve_step`（`_pair_multi`，`runner.py:221`）。
-  - `_device_line()`（`runner.py:419`）只打印 `jax.devices()[0]`。
-  - 续算起点（`runner.py:277` 附近）现在是 NumPy 留在主机上，等第一次取步再上传；
+  - `_start_multi()`（`runner.py:522`）：装配块、挂回调、编译、构造 `StartedRun`；
+    单块走 `whole_step`，多块走 `solve_step`（`_pair_multi`，`runner.py:235`）。
+  - `_device_line()`（`runner.py:439`）只打印 `jax.devices()[0]`。
+  - 续算起点（`runner.py:279` 附近）现在是 NumPy 留在主机上，等第一次取步再上传；
     多 GPU 下需要按块放到各自设备。
-- 构建阶段生成的设备数组：数字滤波 `Inlet`（`multiblock.py:992` 的
-  `mean=jnp.asarray(mean)`，`digitalfilter.py:130`）在装配时就落在默认设备上；
+- 构建阶段生成的设备数组：数字滤波 `Inlet`（`multiblock.py:825` 的
+  `mean=jnp.asarray(mean)`，`digitalfilter.py:132`）在装配时就落在默认设备上；
   `plan` 内的数组由 `digitalfilter.build_plan` 生成。数字滤波只挂在一个入口块上，
   这个块在哪个 GPU，`Inlet`/`State` 及 `advance_compiled` 就要在哪个 GPU 上。
 - 输出/统计：`io.py`、`statistics.py`、`slices.py`、`tecplot.py` 在主机侧按块做
@@ -234,14 +234,14 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
 | 位置 | 作用 |
 |---|---|
 | `src/openjaxTur/multiblock.py:74` / `109` | `Interface` / `Topology` |
-| `src/openjaxTur/multiblock.py:510` / `1443` | `Exchange` / `exchange()` |
-| `src/openjaxTur/multiblock.py:1519` / `1991` / `2198` | `BlockKernels` / `solve_step` / `whole_step` |
-| `src/openjaxTur/multiblock.py:1736` / `1754` | `_device_metrics` / `_device_area` |
-| `src/openjaxTur/multiblock.py:1911` | `mover`（全块 jit 交换） |
-| `src/openjaxTur/runner.py:419` / `490` | `_device_line` / `_start_multi` |
-| `src/openjaxTur/runner.py:221` | `_pair_multi`（two-float 多块步进） |
+| `src/openjaxTur/multiblock.py:510` / `1497` | `Exchange` / `exchange()` |
+| `src/openjaxTur/multiblock.py:1580` / `2198` / `2407` | `BlockKernels` / `solve_step` / `whole_step` |
+| `src/openjaxTur/multiblock.py:1820` / `1839` | `_device_metrics` / `_device_area` |
+| `src/openjaxTur/multiblock.py:2002` | `mover`（守恒量 / Ev / θ / 同步交换） |
+| `src/openjaxTur/runner.py:439` / `522` | `_device_line` / `_start_multi` |
+| `src/openjaxTur/runner.py:235` | `_pair_multi`（two-float 多块步进） |
 | `src/openjaxTur/runtime_config.py:48` | `_SCHEMA`（配置字段定义） |
-| `src/openjaxTur/digitalfilter.py:130` / `737` | `Inlet` / `advance_compiled` |
+| `src/openjaxTur/digitalfilter.py:132` / `739` | `Inlet` / `advance_compiled` |
 
 ## 9. 实现状态（feat/multigpu）
 

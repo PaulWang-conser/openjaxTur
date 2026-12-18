@@ -104,39 +104,21 @@ def _valid_check(block, paired):
     return jax.jit(lambda q, cv: compute(q, None, cv))
 
 
-def _state_valid(cons, lo, blocks, params, checks=None):
+def _state_valid(cons, lo, blocks, params, checks):
     """每步快检各块内区：状态全部有限、rho > 0、T > 0。全部合法返回 True。
 
-    ``checks`` 是 :func:`_valid_check` 编好的逐块快检（``advance.run`` 建一次）；没给时
-    退回逐 op 的急切算法（直接调用本函数的测试等）。各块的布尔标量汇到同一张卡相与，
-    整步只取回主机一次（多卡时不同设备上的布尔量不能直接相与）；只查物性是否还可推进，
-    不替代存盘步的完整检查。
+    ``checks`` 是 :func:`_valid_check` 编好的逐块快检（``advance.run`` 建一次）。
+    各块的布尔标量汇到同一张卡相与，整步只取回主机一次（多卡时不同设备上的布尔量
+    不能直接相与）；只查物性是否还可推进，不替代存盘步的完整检查。
     """
     target = next((device for device in (getattr(block, "device", None) for block in blocks)
                    if device is not None), None)
     combined = None
     for index, block in enumerate(blocks):
-        if checks is not None and checks[index] is not None:
-            if lo is None:
-                good = checks[index](cons[block.name], params.Cv)
-            else:
-                good = checks[index](cons[block.name], lo[block.name], params.Cv)
+        if lo is None:
+            good = checks[index](cons[block.name], params.Cv)
         else:
-            inner = block.grid.inner()
-            q = jnp.asarray(cons[block.name][inner])
-            if lo is not None:
-                q = q + jnp.asarray(lo[block.name][inner])
-            rho = q[0]
-            rho_safe = jnp.where(rho > 0.0, rho, 1.0)
-            u = q[1] / rho_safe
-            v = q[2] / rho_safe
-            w = q[3] / rho_safe
-            temp = ((q[4] - 0.5 * rho_safe * (u * u + v * v + w * w))
-                    / (rho_safe * params.Cv))
-            good = (jnp.isfinite(q).all()
-                    & (rho > 0.0).all()
-                    & jnp.isfinite(temp).all()
-                    & (temp > 0.0).all())
+            good = checks[index](cons[block.name], lo[block.name], params.Cv)
         if target is not None:
             device = getattr(block, "device", None)
             if device is None or (device.platform, device.id) != (target.platform, target.id):
