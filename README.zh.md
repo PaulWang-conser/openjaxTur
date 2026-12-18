@@ -58,7 +58,7 @@ python case/les-dsm-df-hybrid/make_plate_df_cgns.py --out case/les-dsm-df-hybrid
 python -m openjaxTur.main --config input.json
 ```
 
-程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。
+程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。每步还会检查各块内区物性（有限、rho>0、T>0）：出现 T≤0、密度非正或非有限数立即停算，把该步写成 `<前缀>-bad-istep-XXXXXXXX.npz` 后报 `runtime error (invalid state)` 退出。
 
 单 GPU 上可在 WSL 里后台启动：
 
@@ -153,6 +153,7 @@ final = oj.run(case, boundary=blow_suction)
 ## 输出文件
 
 - `<前缀>-istep-XXXXXXXX.npz`：检查点，含每块原始变量（rho、u、v、w、T）和元数据，`--restart` / `time.restart` 使用。
+- `<前缀>-bad-istep-XXXXXXXX.npz`：每步物性检查（T≤0 / rho≤0 / 非有限）触发时的现场快照，格式同检查点（含 `_loN`、`_mu_tN`），不占正常检查点序号。
 - `<前缀>_FILEm.npz`：时间平均场，统计有样本后在存盘步写出。
 - `<前缀>-slice-<种类号>.bin` + `.json`：配置了 `collection` 时的切片数据与索引（裸二进制追加，`np.memmap` 读取）。
 - `<前缀>-field.plt`：开启 `output.rolling_plt` 时的滚动 Tecplot 二进制输出。

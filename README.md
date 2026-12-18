@@ -58,7 +58,7 @@ Run it from the command line:
 python -m openjaxTur.main --config input.json
 ```
 
-The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps.
+The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps. Every step it also checks the interior state (finite, rho>0, T>0): on T<=0, non-positive density or a non-finite value it stops at once, writes that step to `<prefix>-bad-istep-XXXXXXXX.npz`, and exits with `runtime error (invalid state)`.
 
 On a single GPU the job can be started in the background from WSL:
 
@@ -153,6 +153,7 @@ The same mechanism is also available as a named script under `src/openjaxTur/spe
 ## Output files
 
 - `<prefix>-istep-XXXXXXXX.npz`: checkpoint with primitive variables (rho, u, v, w, T) of every block plus metadata; used by `--restart` / `time.restart`.
+- `<prefix>-bad-istep-XXXXXXXX.npz`: snapshot saved when the per-step state check (T<=0 / rho<=0 / non-finite) trips; same layout as a checkpoint (incl. `_loN`, `_mu_tN`), not counted as a normal checkpoint.
 - `<prefix>_FILEm.npz`: time-averaged field, written on save steps once statistics have samples.
 - `<prefix>-slice-<kind>.bin/.json`: collected slices when `collection` is configured.
 - `<prefix>-field.plt`: rolling Tecplot binary when `output.rolling_plt` is on.
