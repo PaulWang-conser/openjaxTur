@@ -4,12 +4,12 @@ English | [中文](README.zh.md)
 
 ``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
 
-**Version 1.0.0.** Current scope: single GPU only (multi-GPU is not supported yet), CGNS meshes only (no built-in meshes; the example case generates its mesh with a script).
+**Version 1.0.0.** Current scope: CGNS meshes only (no built-in meshes; the example case generates its mesh with a script). Multi-block meshes automatically spread their blocks over all visible GPUs; single-zone meshes run on one device.
 
 ## Features and advantages
 
 - **Multi-block CGNS meshes**: one or several zones, 1-to-1 interfaces with synchronous ghost-cell exchange every RK stage, in-block periodic axes, and curvilinear metrics computed from the mesh coordinates.
-- **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage.
+- **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage. On machines with several GPUs, blocks are assigned round-robin to the visible devices and each block keeps its state and kernels on its own device.
 - **Broad scheme set**: inviscid `UP7`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
 - **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`, `les-qkm`.
 - **Turbulent inflow**: digital-filter inflow with a target profile, plus steady inflow profiles, isothermal walls, far-field and outflow boundaries.
@@ -62,12 +62,21 @@ python -m openjaxTur.main --config input.json
 
 The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps. Every step it also checks the interior state (finite, rho>0, T>0): on T<=0, non-positive density or a non-finite value it stops at once, writes that step to `<prefix>-bad-istep-XXXXXXXX.npz`, and exits with `runtime error (invalid state)`.
 
-On Linux (native or WSL), a single-GPU job can be started in the background from bash:
+On Linux (native or WSL), a GPU job can be started in the background from bash:
 
 ```bash
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 ```
+
+### Multi-GPU runs
+
+For a multi-block mesh, if JAX sees more than one device, block `i` is placed on visible device `i % N` (round-robin). The startup banner prints the assignment as `device-map=Zone1->gpu:0, Zone2->gpu:1, ...`. Blocks exchange ghost cells through small device-to-device copies; single-device and single-block runs keep the original single-jit exchange path.
+
+- Control which GPUs are used by setting `CUDA_VISIBLE_DEVICES` before starting Python, for example `CUDA_VISIBLE_DEVICES=0,1`. Leaving one GPU visible keeps the single-GPU path.
+- Each block must fit on one GPU: there is no domain decomposition inside a single zone.
+- `XLA_PYTHON_CLIENT_PREALLOCATE=false` is recommended so each visible GPU allocates memory on demand instead of reserving a large fraction up front.
+- Results are bitwise identical to a single-device run of the same mesh and settings.
 
 ## Configuration reference
 
