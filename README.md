@@ -1,2 +1,263 @@
 # openjaxTur
-JAX finite-difference solver for compressible Navier-Stokes on structured CGNS meshes
+
+English | [中文](README.zh.md)
+
+``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
+
+**Version 1.0.** Current scope: single GPU only (multi-GPU is not supported yet), CGNS meshes only (no built-in meshes; the example case generates its mesh with a script).
+
+## Features and advantages
+
+- **Multi-block CGNS meshes**: one or several zones, 1-to-1 interfaces with synchronous ghost-cell exchange every RK stage, in-block periodic axes, and curvilinear metrics computed from the mesh coordinates.
+- **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage.
+- **Broad scheme set**: inviscid `UP7`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
+- **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`, `les-qkm`.
+- **Turbulent inflow**: digital-filter inflow with a target profile, plus steady inflow profiles, isothermal walls, far-field and outflow boundaries.
+- **Accuracy on a fixed FP32 chain**: two state representations, `two-float` (default, hi/lo pair) and `fp32-exact-coeff`.
+- **Complete I/O**: checkpoints (NPZ), restart, time averages, slice collection, rolling Tecplot output.
+- **Python library API** (`import openjaxTur.library as oj`) with user boundary and source callbacks, so custom boundary conditions can live in your run script.
+
+## Installation
+
+Requirements: Python 3.10+, JAX (CPU or CUDA), NumPy, h5py.
+
+```bash
+pip install -e .
+```
+
+On a GPU machine install the CUDA build of JAX first (see the JAX installation guide), then run the command above.
+
+## Quick start
+
+A run is described by an `input.json` and a CGNS mesh:
+
+```json
+{
+  "case": {"name": "external_flow"},
+  "mesh": {"format": "cgns", "file": "case/les-dsm-df-hybrid/plate_df_4blk.cgns"},
+  "boundary": {"wall_temperature": 1.9, "aoa": 0, "aoss": 0},
+  "physics": {"Re": 635000, "Ama": 2.25, "ref_t": 169.44, "pr": 0.7, "prt": 0.9, "turbulence": "les-dsm"},
+  "numerics": {
+    "scheme": "WENO7", "viscous": true, "vis_order": "CD6",
+    "flux_scale": [14400, 71040, 71040], "precision_plan": "two-float"
+  },
+  "time": {"dt": 0.00033, "end_time": 12},
+  "output": {"dir": "output", "kstep_show": 500, "kstep_save": 6000}
+}
+```
+
+For the example case, generate the mesh first (the 209 MB mesh is not committed):
+
+```bash
+python case/les-dsm-df-hybrid/make_plate_df_cgns.py --out case/les-dsm-df-hybrid/plate_df_4blk.cgns
+```
+
+Run it from the command line:
+
+```bash
+python -m openjaxTur.main --config input.json
+```
+
+The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps.
+
+On a single GPU the job can be started in the background from WSL:
+
+```bash
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
+```
+
+## Configuration reference
+
+All keys are optional unless noted; a command-line flag overrides the JSON value.
+
+| Section | Keys |
+|---|---|
+| `case` | `name` (`external_flow`, the only case) |
+| `mesh` | `format` (`cgns`), `file` (CGNS path, required) |
+| `boundary` | `wall_temperature` (required, > 0), `aoa`, `aoss` (degrees), `farfield_band` (bool), `inflow` (`profile` or `digital_filter`), `inflow_profile` (required when the mesh has a BCInflow face) |
+| `physics` | `Re`, `Ama`, `ref_t` (default 288.15 K), `pr` (0.7), `prt` (0.9), `turbulence`, `sst_tu`, `sst_nu_ratio`, `sa_nu_ratio` |
+| `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `viscous`, `vis_order` (`CD6`/`CD8`), `flux_scale` (three-axis reference scale, required), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
+| `time` | `dt` (required), `end_time`, `restart`, `resetmean`, `restart_allow_mismatch` |
+| `output` | `dir`, `kstep_show`, `kstep_save`, `rolling_plt` |
+| `statistics` | `istride`, `time_mean` |
+| `collection` | `N_coll`, `time_coll`, `stridecoll`, `slices` |
+| `digitalfilter` | `target`, `seed`, `temperature`, `u0`, `period`, `initial` |
+
+Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--flux-scale`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
+
+## Mesh and boundary conventions
+
+- A CGNS mesh has one or more zones. Each zone is one block; 1-to-1 connections between zones become interfaces (ghost cells exchanged every RK stage), and in-block periodic axes are supported.
+- `flux_scale` is the reference scale for the epsilon of the WENO schemes: for each axis, the product of the other two axes' global vertex count of the equivalent single block.
+- `boundary.inflow = "digital_filter"` requires `digitalfilter.target` and `digitalfilter.seed`; the inlet fluctuates around `boundary.inflow_profile`.
+
+### CGNS boundary condition mapping
+
+The face type is derived from the CGNS `BCType` (SIDS name); unsupported types are rejected when the mesh is read.
+
+| CGNS BCType | Solver kind | Treatment |
+|---|---|---|
+| `BCWall` | `wall` | No-slip isothermal wall at `boundary.wall_temperature`; ghost layers zeroed, one-sided difference band on |
+| `BCFarfield` | `farfield` | Far-field state from `boundary.aoa` / `boundary.aoss`; band on unless `boundary.farfield_band` turns it off |
+| `BCExtrapolate`, `BCOutflow`, `BCOutflowSubsonic` | `outflow` | Zero-gradient extrapolation; one-sided band on |
+| `BCOutflowSupersonic` | `nonreflecting` | Non-reflecting outflow (interior point keeps half the split-flux difference) |
+| `BCInflow` | `inflow` | Steady inflow profile from `boundary.inflow_profile`, or digital-filter inflow when `boundary.inflow = "digital_filter"` |
+| `BCSymmetryPolar` | `periodic` | In-block periodic axis; must appear as a pair |
+
+Interfaces between zones are not physical boundaries: they are recognised from the CGNS 1-to-1 connections (`GridConnectivity1to1_t`) and exchanged by the solver. A zone may also contain in-block periodic faces (`BCSymmetryPolar` pairs) on any axis.
+
+### Special boundary conditions in the run script
+
+For a boundary that the CGNS `BCType` table cannot express (blowing/suction, moving wall, local heating, etc.) pass a Python callback to the library API. The callback runs after the regular boundary treatment of every RK stage, once per block, and sees the conservative state `q` (with ghost cells, shape `(5, nk+8, nj+8, ni+8)`) and a per-block `info` object:
+
+```python
+import jax.numpy as jnp
+from openjaxTur import library as oj
+
+XB, XE, ZB, ZE, AW = 0.5, 1.0, 0.0, 0.175, 0.02
+
+def blow_suction(q, info):
+    # Only act on the j- wall face of the blocks that have one.
+    if info.faces.get("j-") != "wall" or info.coords is None:
+        return q
+    x = jnp.asarray(info.coords["x"])          # interior (nk, nj, ni)
+    z = jnp.asarray(info.coords["z"])
+    xw, zw = x[:, 0, :], z[:, 0, :]
+    inside = (xw >= XB) & (xw <= XE) & (zw >= ZB) & (zw <= ZE)
+    vn = AW * jnp.sin(2.0 * jnp.pi * (xw - XB) / (XE - XB)) \
+            * jnp.sin(2.0 * jnp.pi * (zw - ZB) / (ZE - ZB))
+    vn = jnp.where(inside, vn, 0.0)
+    kz, jy, ix = info.edge("j-")               # wall points
+    rho_w = q[0, kz, jy, ix]
+    v = vn[:, None, :].astype(q.dtype)
+    q = q.at[1, kz, jy, ix].set(0.0)
+    q = q.at[2, kz, jy, ix].set(rho_w * v)     # normal momentum
+    q = q.at[3, kz, jy, ix].set(0.0)
+    q = q.at[4, kz, jy, ix].add(0.5 * rho_w * v * v)
+    return q
+
+case = oj.load("input.json")
+final = oj.run(case, boundary=blow_suction)
+```
+
+Rules of the callback:
+
+- Signature is `boundary(q, info)`; return an array with the same shape as `q` and the same dtype. Only the physical-face window (the boundary-point layer and the ghost layers outside it) is kept; changes elsewhere (interior, interfaces) are discarded.
+- `info` is `openjaxTur.boundary.MeshInfo`: `info.faces` maps each of the six sides to its kind (`"wall"`, `"farfield"`, `"outflow"`, `"inflow"`, `"periodic"`, `"interface"`); `info.coords` holds the interior coordinates `x`, `y`, `z` (shape `(nk, nj, ni)`); `info.inner`, `info.ghosts(side)`, `info.edge(side)` give index slices; `info.position` is the block's window in the equivalent single block (`None` when not recorded).
+- The function is called once per block per RK stage, in block order. It is traced by JAX, so use only array operations, no Python branching on array values.
+- The library call and the CLI produce identical results when no callback is given; with a callback the run uses the library path (`oj.run` / `oj.steps`).
+
+The same mechanism is also available as a named script under `src/openjaxTur/special_boundaries/`: set `"specificboundary": "blow_suction_wall.py"` in `input.json` (or `--specificboundary blow_suction_wall.py`). A script must define `build_special_boundary(case)` returning an object with `bc_apply(q, info)`; the script receives `{"blocks": {"iblk0": info, ...}, "params": params}`. See `src/openjaxTur/special_boundaries/blow_suction_wall.py` for the complete example.
+
+## Output files
+
+- `<prefix>-istep-XXXXXXXX.npz`: checkpoint with primitive variables (rho, u, v, w, T) of every block plus metadata; used by `--restart` / `time.restart`.
+- `<prefix>_FILEm.npz`: time-averaged field, written on save steps once statistics have samples.
+- `<prefix>-slice-<kind>.bin/.json`: collected slices when `collection` is configured.
+- `<prefix>-field.plt`: rolling Tecplot binary when `output.rolling_plt` is on.
+
+## Library usage
+
+```python
+from openjaxTur import library as oj
+
+case = oj.load("input.json")
+final = oj.run(case)          # {"iblk0": array, "iblk1": array, ...}
+
+for step, t, field in oj.steps(case):
+    ...
+```
+
+`oj.load` also accepts a dict with the same structure as `input.json`. `oj.run(case, boundary=fn)` attaches a user boundary function `fn(q, info)` called once per block per stage; for single-zone meshes `oj.run(case, source=fn)` adds a source term `fn(q, info)` returning the conservative increment. `info` carries `coords`, `faces`, `inner`, `ghosts(side)`, `edge(side)` and `position`.
+
+## Repository layout
+
+```
+src/openjaxTur/        solver package
+  runner.py            startup: mesh validation, assembly, restart, CFL report, warm-up
+  advance.py           time loop: stepping, display, checkpoints, statistics, slices
+  multiblock.py        topology, block assembly, ghost exchange, RK stage orchestration
+  boundary.py          boundary conditions and ghost-layer filling
+  solver.py            inviscid RHS, SSP-RK3, CFL report
+  viscous.py           viscous fluxes and divergence
+  schemes.py           reconstruction schemes, hybrid switching, split thermodynamics
+  fluxsplit.py         flux splitting (Steger-Warming, Roe, HLLC, AUSMPW)
+  turbulentModel.py    turbulence and subgrid models
+  digitalfilter.py     digital-filter turbulent inflow
+  mesh.py              CGNS reader, boundary condition mapping, FaceBoundary and curvilinear metrics
+  io.py                checkpoint read/write, restart validation
+  runtime_config.py    input.json parsing, validation and CLI merge
+  main.py              command-line entry point
+  library.py           Python library API
+  statistics.py        time averaging
+  slices.py            slice collection
+  tecplot.py           rolling Tecplot output
+  twofloat.py          two-float arithmetic helpers
+  special_boundaries/  user boundary scripts
+  utils/               helpers not on the solver path (see below)
+case/                  example case with mesh generator, reference data and figures
+docs/                  method and format notes
+examples/              minimal example configuration
+```
+
+## Utilities (`openjaxTur.utils`)
+
+The scripts under `src/openjaxTur/utils/` are not used by the solver; run them as
+modules from the repository root (or after `pip install -e .`):
+
+| Module | Purpose |
+|---|---|
+| `clbl` | compressible laminar flat-plate boundary layer march (Python port of CLBL); writes the inlet profile `y rho u v T` |
+| `wall_jets` | wall-jet boundary callbacks (`sine_jet`, `pressure_jet`, `jets`) for `oj.run(case, boundary=...)` |
+| `digital_filter.make_target` | builds the digital-filter target and inlet profile files from a Fluent wall-normal profile (uses the local STREAmS `database_bl.dat` in the same directory, gitignored; source and download URL in `src/openjaxTur/utils/digital_filter/README.md` §1.1) |
+| `exact_riemann` | exact Riemann solution of the Sod shock tube (verification) |
+| `velocity_transforms` | Griffin et al. (2021) family velocity transformations from collected slices, writes Tecplot ASCII `.dat` |
+| `reynolds_stress` | density-weighted Reynolds stresses (Reynolds fluctuations) from collected slices, writes Tecplot ASCII `.dat` |
+| `npz_to_plt` | converts a checkpoint `.npz` to a Tecplot binary `.plt` (one zone per block) |
+| `profile_common` | shared slice averaging and wall-normal derivatives for the profile utilities |
+| `tecplot_dat` | Tecplot ASCII `.dat` writer (POINT format) used by the profile utilities |
+
+The two profile utilities read the collected slices
+(`<prefix>-slice-<kind>.bin/.json`) and the CGNS mesh, average in time and along
+the spanwise direction, and write one ordered zone per slice station:
+
+```bash
+python -m openjaxTur.utils.velocity_transforms --mesh mesh.cgns --out-dir output \
+    --prefix <prefix> --re 635000 --ama 2.25 --ref-t 169.44 --pr 0.7 --out velocity_transforms.dat
+python -m openjaxTur.utils.reynolds_stress --mesh mesh.cgns --out-dir output \
+    --prefix <prefix> --re 635000 --ama 2.25 --ref-t 169.44 --pr 0.7 --out reynolds_stress.dat
+python -m openjaxTur.utils.npz_to_plt --mesh mesh.cgns \
+    --npz output/<prefix>-istep-00006000.npz --out field.plt
+```
+
+`velocity_transforms` computes Van Driest, Trettel-Larsson (Eq. 2),
+quasi-equilibrium (Eq. 1), total-stress (Eq. 4), constant-tau (Eq. 5),
+Zhang et al. (2012) and HLPP (2023) with the Favre mean velocity and
+5-point Lagrange derivatives on the non-uniform wall-normal grid.
+`reynolds_stress` uses Reynolds fluctuations `u' = u - u_bar` (not Favre
+fluctuations) scaled as `rho_bar <u_i' u_j'> / (rho_w u_tau^2)`.
+
+## Example case
+
+`case/les-dsm-df-hybrid/` holds a complete Mach 2.25 flat-plate LES case:
+`input.json`, the mesh generator `make_plate_df_cgns.py`, the velocity
+transformation and Reynolds stress `.dat` profiles, the literature and DNS/SST
+reference data, and the comparison and cross-section figures. The 209 MB mesh
+and the 349 MB final `.plt` are not committed: generate the mesh with
+`make_plate_df_cgns.py` and the `.plt` with `openjaxTur.utils.npz_to_plt`. See
+its `README.md` for details.
+
+## Validation and tests
+
+```bash
+pytest tests/
+```
+
+## Development
+
+Version 1.0 was developed over about one month with the help of AI coding agents. The full development consumed roughly 6.8 billion tokens including cache reads (about 224M input, 23M output and 6.57B cache reads across 121 sessions and 181 active hours). Most of the work used free models, so the real out-of-pocket cost was under US$50 (the list-price value of the same usage is far higher).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

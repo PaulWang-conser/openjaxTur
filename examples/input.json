@@ -1,0 +1,15 @@
+{
+  "case": {"name": "external_flow"},
+  "mesh": {"format": "cgns", "file": "../case/les-dsm-df-hybrid/plate_df_4blk.cgns"},
+  "boundary": {"wall_temperature": 1.9, "aoa": 0, "aoss": 0},
+  "physics": {"Re": 635000, "Ama": 2.25, "ref_t": 169.44, "pr": 0.7, "prt": 0.9, "turbulence": "les-dsm"},
+  "numerics": {
+    "scheme": "WENO7",
+    "viscous": true,
+    "vis_order": "CD6",
+    "flux_scale": [14400, 71040, 71040],
+    "precision_plan": "two-float"
+  },
+  "time": {"dt": 0.00033, "end_time": 12},
+  "output": {"dir": "output", "kstep_show": 500, "kstep_save": 6000}
+}

@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+*.cgns
+output/
+*.npz
+*.plt
+.pytest_cache/
+
+# reference .npz files shipped with the example case
+# (its mesh and final .plt are large and regenerated locally, so they stay ignored)
+!case/**/*.npz
+
+# STREAmS database (GPLv3, kept locally, not committed): see digital_filter/README.md 1.1
+src/openjaxTur/utils/digital_filter/database_bl.dat

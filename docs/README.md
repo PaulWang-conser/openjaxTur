@@ -1,0 +1,14 @@
+# Documentation
+
+The solver is documented in module docstrings and in the main `README.md`.
+Numerical conventions (conservative variables, ghost-cell layout, boundary band,
+time step, hybrid scheme) are described at the top of the corresponding modules:
+
+- `src/openjaxTur/fields.py` — array layout and ghost cells
+- `src/openjaxTur/solver.py` — inviscid RHS, SSP-RK3, CFL
+- `src/openjaxTur/viscous.py` — viscous fluxes and divergence
+- `src/openjaxTur/schemes.py` — reconstruction schemes and hybrid switching
+- `src/openjaxTur/boundary.py` — boundary conditions and ghost layers
+- `src/openjaxTur/multiblock.py` — multi-block topology, exchange and orchestration
+- `src/openjaxTur/io.py` — checkpoint format and restart validation
+- `src/openjaxTur/digitalfilter.py` — digital-filter turbulent inflow
