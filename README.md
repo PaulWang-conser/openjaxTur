@@ -74,7 +74,7 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 For a multi-block mesh with more than one visible device, blocks are spread over the visible GPUs automatically: neighbours stay on the same GPU as far as possible and the block loads are balanced across GPUs. The assignment minimises the interface weight crossing devices (interface points) subject to a max/mean load ratio of 1.2 (a chain of blocks is cut into contiguous groups). Each block keeps its state, two-float low part, metrics/area coefficients, digital-filter inlet and statistics sums on its own device; ghost cells are exchanged by small per-interface gather/scatter jits with `jax.device_put` transfers between devices. Single-block and single-device runs keep the original single-jit path.
 
 - The startup banner prints `device-map=Zone1->gpu:0, ...`, `device-load=gpu:0=50.0%, ...` and `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`.
-- Control the devices with `CUDA_VISIBLE_DEVICES` before starting Python, or with the optional `parallel` group of `input.json`: `parallel.gpus` lists the visible-device indices to use (default: all visible devices) and `parallel.assign` is `"auto"` (default), a list of device indices in zone order such as `[0, 0, 1, 1]`, or an object mapping zone names to indices such as `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`. Manual indices must be listed in `parallel.gpus` when that key is given. A single device, a single block, or a single device chosen through `parallel` keeps the single-jit exchange path.
+- Control the devices with `CUDA_VISIBLE_DEVICES` before starting Python, or with the optional `parallel` group of `input.json`: `parallel.gpus` lists the visible-device indices to use (default: all visible devices) and `parallel.assign` is `"auto"` (default), a list of device indices in zone order such as `[0, 0, 1, 1]`, or an object mapping zone names to indices such as `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`. Manual indices must be listed in `parallel.gpus` when that key is given. A single-zone mesh rejects `parallel.*` and runs on one device; a single device, or one device chosen through `parallel`, keeps the single-jit exchange path.
 - Each block must fit on one GPU: there is no domain decomposition inside a single zone.
 - `XLA_PYTHON_CLIENT_PREALLOCATE=false` is recommended so each visible GPU allocates memory on demand instead of reserving a large fraction up front.
 - Results are bitwise identical to a single-device run of the same mesh and settings for continuous stepping; a run restarted from a checkpoint matches to round-off.
@@ -95,7 +95,7 @@ All keys are optional unless noted; a command-line flag overrides the JSON value
 | `statistics` | `istride`, `time_mean` |
 | `collection` | `N_coll`, `time_coll`, `stridecoll`, `slices` |
 | `digitalfilter` | `target`, `seed`, `temperature`, `u0`, `period`, `initial` |
-| `parallel` | `gpus` (visible-device indices, default all visible), `assign` (`"auto"`, a list of device indices in zone order, or a `{zone: index}` object) |
+| `parallel` | multi-block meshes only: `gpus` (visible-device indices, default all visible), `assign` (`"auto"`, a list of device indices in zone order, or a `{zone: index}` object) |
 
 Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
 
@@ -278,6 +278,8 @@ Thanks to GPT, TRAE, GLM and DeepSeek for the AI coding assistance used to build
 
 - [OpenCFD-IMECH](https://github.com/OpenCFD-IMECH) — the OpenCFD high-fidelity CFD codes from the Institute of Mechanics, CAS; the numerical methods, boundary treatment and validation cases of this solver follow them.
 - [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine) — thanks, my friend.
+
+Thanks to [ouyangjiahong26](https://github.com/ouyangjiahong26) for the Linux / JAX compatibility fixes and the first block-level multi-GPU runtime (PRs #5 and #6).
 
 ## License
 
