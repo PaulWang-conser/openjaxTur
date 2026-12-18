@@ -19,13 +19,15 @@
 
 ## 安装
 
-依赖：Python 3.10+、JAX（CPU 或 CUDA）、NumPy、h5py。
+依赖：Python 3.10+、JAX 0.4.30 及以上（CPU 或 CUDA）、NumPy、h5py、SciPy。求解器在 Linux 上使用 Python 3.11 与 JAX 0.4.30、0.4.38、0.10.2（CPU）验证过；标准 JAX 发行版没有 `jax.lax.fma` 时，`two-float` 路径会自动退回 Dekker 分裂。
 
 ```bash
 pip install -e .
 ```
 
 在 GPU 机器上先安装 CUDA 版 JAX（见 JAX 官方安装说明），再执行上面的命令。
+
+本 README 中的命令均使用 bash 语法。Linux 原生环境可直接运行；Windows 用户请在 WSL 中运行。
 
 ## 快速开始
 
@@ -60,7 +62,7 @@ python -m openjaxTur.main --config input.json
 
 程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。每步还会检查各块内区物性（有限、rho>0、T>0）：出现 T≤0、密度非正或非有限数立即停算，把该步写成 `<前缀>-bad-istep-XXXXXXXX.npz` 后报 `runtime error (invalid state)` 退出。
 
-单 GPU 上可在 WSL 里后台启动：
+单 GPU 上可在 Linux 原生环境或 WSL 的 bash 里后台启动：
 
 ```bash
 export XLA_PYTHON_CLIENT_PREALLOCATE=false

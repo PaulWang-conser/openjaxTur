@@ -31,8 +31,24 @@ import jax.numpy as jnp
 import numpy as np
 
 #: Dekker 分裂常数：FP32 尾数 24 位，取 2^ceil(24/2)+1 = 2^12+1。
-#: 只在没有 fma 的平台上用（本包用 jax.lax.fma，见 two_prod）。
+#: 只在没有 fma 的平台上用（见 two_prod）。
 SPLITTER = jnp.float32(4097.0)
+
+#: 当前 JAX 是否提供融合乘加原语。部分 JAX 版本没有 jax.lax.fma，
+#: 此时 two_prod 走 Dekker 分裂，交叉项用无误差乘法累加，保持 two-float 精度。
+_LAX_FMA = getattr(jax.lax, "fma", None)
+
+
+def _mul_add_exact(acc, a, b):
+    """计算 acc + a * b，乘积的舍入误差也保留下来。
+
+    没有 jax.lax.fma 时的回退：用 :func:`two_prod_dekker` 把乘积分成
+    p + e，再把 p、e 依次加进 acc。只在一次 pair 乘法里调用，成本高于
+    单条 fma，但精度只差最后一次加法舍入。
+    """
+    p, pe = two_prod_dekker(a, b)
+    s, se = two_sum(acc, p)
+    return s + (se + pe)
 
 
 def two_sum(a, b):
@@ -60,12 +76,14 @@ def fast_two_sum(a, b):
 def two_prod(a, b):
     """无误差乘法：返回 (p, e)，满足 p + e == a * b 精确成立。
 
-    用 jax.lax.fma（jnp.fma 在 JAX 里不存在，已确认 lax.fma 可用）。
-    e = fma(a, b, -p) 一步给出乘积的舍入残差。
+    有 jax.lax.fma 时用 e = fma(a, b, -p) 一步给出乘积的舍入残差；
+    没有时退回 Dekker 分裂的 :func:`two_prod_dekker`。
     """
-    p = a * b
-    e = jax.lax.fma(a, b, -p)
-    return p, e
+    if _LAX_FMA is not None:
+        p = a * b
+        e = _LAX_FMA(a, b, -p)
+        return p, e
+    return two_prod_dekker(a, b)
 
 
 def split(a):
@@ -124,8 +142,12 @@ def pair_mul_coeff(coeff, value):
     ch, cl = coeff
     vh, vl = value
     p, e = two_prod(ch, vh)
-    e = jax.lax.fma(ch, vl, e)
-    e = jax.lax.fma(cl, vh, e)
+    if _LAX_FMA is not None:
+        e = _LAX_FMA(ch, vl, e)
+        e = _LAX_FMA(cl, vh, e)
+    else:
+        e = _mul_add_exact(e, ch, vl)
+        e = _mul_add_exact(e, cl, vh)
     return fast_two_sum(p, e)
 
 
@@ -136,7 +158,10 @@ def pair_mul_scalar(scalar, value):
     """
     vh, vl = value
     p, e = two_prod(scalar, vh)
-    e = jax.lax.fma(scalar, vl, e)
+    if _LAX_FMA is not None:
+        e = _LAX_FMA(scalar, vl, e)
+    else:
+        e = _mul_add_exact(e, scalar, vl)
     return fast_two_sum(p, e)
 
 

@@ -47,6 +47,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 from dataclasses import dataclass
@@ -112,7 +113,8 @@ class Stream:
     half_x: int       # 流向卷积的半宽
 
 
-@jax.tree_util.register_dataclass
+@functools.partial(jax.tree_util.register_dataclass,
+                   data_fields=("vf", "key", "history"), meta_fields=())
 @dataclass(frozen=True)
 class State:
     """入口在一个时刻上的状态：上一次的滤波结果、随机器的 key 和四层鬼胞的历史。
