@@ -4,12 +4,12 @@
 
 `openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
-**V1.0 版本。** 当前范围：只支持单 GPU（暂不支持多 GPU），只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。
+**V1.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。
 
 ## 主要特性与优势
 
 - **多块 CGNS 网格**：支持单 zone 或多 zone，zone 之间 1 对 1 接口在每个 RK 阶段同步交换鬼胞，支持块内周期轴，曲线坐标度量由网格坐标自动计算。
-- **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。
+- **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按轮询分到可见设备，每块的状态和核函数都留在自己的设备上。
 - **格式丰富**：无粘 `UP7`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
 - **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`、`les-qkm`。
 - **湍流入口**：数字滤波入口（配合目标剖面），以及定常入口剖面、等温壁、远场与出口边界。
@@ -62,12 +62,21 @@ python -m openjaxTur.main --config input.json
 
 程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。
 
-单 GPU 上可在 Linux 原生环境或 WSL 的 bash 里后台启动：
+可在 Linux 原生环境或 WSL 的 bash 里后台启动：
 
 ```bash
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 ```
+
+### 多 GPU 运行
+
+对于多块网格，如果 JAX 能看到多张设备，第 `i` 块会分到第 `i % N` 张可见设备（轮询分配）。启动信息会打印分配表，例如 `device-map=Zone1->gpu:0, Zone2->gpu:1, ...`。块间鬼胞交换使用小规模设备间拷贝；单设备或单块网格仍走原来的单 jit 交换路径。
+
+- 启动 Python 前通过 `CUDA_VISIBLE_DEVICES` 控制使用的 GPU，例如 `CUDA_VISIBLE_DEVICES=0,1`；只留一张卡可见时仍走单卡路径。
+- 每个块必须能放进一张 GPU：单 zone 内部不做区域分解。
+- 建议设置 `XLA_PYTHON_CLIENT_PREALLOCATE=false`，让每张可见 GPU 按需分配显存，而不是启动时预先占用一大块。
+- 多卡结果与相同网格和配置的单设备运行逐位一致。
 
 ## 配置参考
 

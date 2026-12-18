@@ -334,6 +334,12 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
         else:
             inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
         started = replace(started, inlet=inlet)
+        digital_block = next(block for block in started.blocks
+                             if block.execution.digital is not None)
+        if digital_block.device is not None:
+            inlet = jax.tree_util.tree_map(
+                lambda value: jax.device_put(value, digital_block.device), inlet)
+            started = replace(started, inlet=inlet)
         if digital.stream is not None:
             # 初场扰动：stream 只在从头算而且 initial > 0 的这条路径上
             # 不是 None，续算和 initial=0（缺省）都不到这里；"profile" 模式根本没有 digital。
@@ -346,9 +352,8 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
             started = replace(started, cons=cons)
     paired = config.mode() == config.MODE_TWO_FLOAT
     # 状态一律按 FP32 存（两种模式都是）；two-float 另带一份 lo（pair 的低位）
-    cons = {name: (q.astype(np.float32) if isinstance(q, np.ndarray)
-                   else jnp.asarray(q, dtype=jnp.float32))
-            for name, q in cons.items()}
+    cons = {block.name: multiblock._put_state(cons[block.name], block.device)
+            for block in started.blocks}
     lo = None
     if paired:
         lo = {name: jnp.zeros_like(q) for name, q in cons.items()}
@@ -358,7 +363,8 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
                 print("note: the mesh or Cv changed since the restart checkpoint was written; its "
                       "pair low part is dropped and starts at zero")
             else:
-                lo = {name: jnp.asarray(lo_start[name], dtype=jnp.float32) for name in cons}
+                lo = {block.name: multiblock._put_state(lo_start[block.name], block.device)
+                      for block in started.blocks}
         elif getattr(args, "restart", None) and not io.has_lo(args.restart):
             print("note: the restart checkpoint holds no pair low part; it starts at zero")
         started = replace(started, lo=lo)
@@ -384,7 +390,7 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
     _report_cfl(cons, started.blocks, started.params, args.dt)
     compile_started = time.time()
     _warm_up(started.step_once, cons, args.dt, args, t, started.where, inlet=started.inlet,
-             lo=lo)
+             lo=lo, blocks=started.blocks)
     # 所有编译都在预热那一步完成（见 _warm_up）：它花的时间就是编译耗时，打出来
     print(f"compile-time={time.time() - compile_started:.2f}s")
     return replace(started, cons=cons, t=t, step=step, lo=lo,
@@ -434,21 +440,33 @@ def _scheme_text(args) -> str:
     return text
 
 
-def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None):
+def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=None):
     """进循环以前先用起点状态空走一步、结果丢掉：所有编译都在这一步完成，编译出的错和第一步
     跑出来的错分得开。起点各拷一份再交出去：单块的整步 jit 会把输入的缓冲捐掉。两边都在续算、
     报 CFL 以后从实际起点预热。数字滤波的运行把入口的状态原样传给
     step_once（整步的 jit 不捐它，推进返回新的一份，原来那份不动），返回的新状态丢掉：预热
     不能推进真实的状态。``comp`` 是「FP32 状态 + 补偿阶段更新」的补偿项，同样各拷一份。"""
+    def copy(value, block):
+        array = jnp.array(value)
+        if block is not None and block.device is not None:
+            array = jax.device_put(array, block.device)
+        return array
+
     try:
-        fresh = {name: jnp.array(q) for name, q in cons.items()}
+        if blocks is None:
+            fresh = {name: jnp.array(q) for name, q in cons.items()}
+        else:
+            fresh = {block.name: copy(cons[block.name], block) for block in blocks}
         if lo is None:
             if inlet is None:
                 step_once(fresh, dt)
             else:
                 step_once(fresh, dt, inlet)
         else:
-            fresh_lo = {name: jnp.array(c) for name, c in lo.items()}
+            if blocks is None:
+                fresh_lo = {name: jnp.array(c) for name, c in lo.items()}
+            else:
+                fresh_lo = {block.name: copy(lo[block.name], block) for block in blocks}
             if inlet is None:
                 step_once(fresh, fresh_lo, dt)
             else:
@@ -552,6 +570,10 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         f"case={args.case} blocks={len(built.blocks)}",
         f"{_scheme_text(args)} viscous={vis_order is not None} precision={config.precision_name()}",
         f"flux_scale={tuple(setup.flux_scale)}"]
+    if any(block.device is not None for block in built.blocks):
+        lines.append("device-map=" + ", ".join(
+            f"{block.name}->{block.device.platform}:{block.device.id}"
+            for block in built.blocks))
     if vis_order is not None:
         lines.append(f"vis-order={args.vis_order} Re={params.Re} Ama={params.Ama} "
                      f"Ref_T={params.Ref_T} Pr={params.Pr}")
