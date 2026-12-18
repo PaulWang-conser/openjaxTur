@@ -252,6 +252,13 @@ pytest tests/
 
 V1.0 整套代码开发耗时约一个月，借助 AI 编程代理完成。整个开发过程 token 消耗约 68 亿（含缓存读取：输入约 2.24 亿、输出约 2300 万、缓存读取约 65.7 亿，共 121 个会话、181 小时活跃时长）。其中大部分用的是免费模型，因此实际花费低于 50 美元（同一用量按标价计远高于此）。
 
+## 致谢
+
+感谢 GPT、TRAE、GLM、DeepSeek 在开发过程中提供的 AI 编程协助，同时感谢以下开源项目：
+
+- [OpenCFD-IMECH](https://github.com/OpenCFD-IMECH)：中国科学院力学研究所的高精度 CFD 程序 OpenCFD，本项目的数值方法、边界处理和验证算例均以其为参照。
+- [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine)：感谢好友。
+
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。

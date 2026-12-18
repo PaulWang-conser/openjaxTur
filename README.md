@@ -258,6 +258,13 @@ pytest tests/
 
 Version 1.0 was developed over about one month with the help of AI coding agents. The full development consumed roughly 6.8 billion tokens including cache reads (about 224M input, 23M output and 6.57B cache reads across 121 sessions and 181 active hours). Most of the work used free models, so the real out-of-pocket cost was under US$50 (the list-price value of the same usage is far higher).
 
+## Acknowledgements
+
+Thanks to GPT, TRAE, GLM and DeepSeek for the AI coding assistance used to build this solver, and to the following open-source projects:
+
+- [OpenCFD-IMECH](https://github.com/OpenCFD-IMECH) — the OpenCFD high-fidelity CFD codes from the Institute of Mechanics, CAS; the numerical methods, boundary treatment and validation cases of this solver follow them.
+- [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine) — thanks, my friend.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
