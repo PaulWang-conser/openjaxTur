@@ -260,7 +260,8 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
   度量/面积（缓存键带设备）、DF 入口状态与均值、统计累加和（含续算读回）都在自己的设备上；
   每块 jit 只以本块设备数组为输入；跨卡鬼胞逐接口 gather/scatter + `device_put`。
   `advance._state_valid` 改为每块各自归约、主机合并（原实现把各块布尔量直接 `&`，多卡下会碰
-  不同设备）。
+  不同设备）。湍流模型的 `mu_t_fn` / `tur_rhs` 回调和边界执行器也在 `jax.default_device(块设备)`
+  上下文里构造，`filter_width` 的 `delta`、壁面距离等提前建的 jnp 常量落在块设备上，不在设备 0。
 - 启动打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=..%...`、
   `parallel=assign=auto gpus=[..] cut-interfaces=.. cut-points=..`。
 - 本地验证（4 个 CPU 设备：`JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4`，

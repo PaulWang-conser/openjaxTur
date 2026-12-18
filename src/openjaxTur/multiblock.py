@@ -1253,10 +1253,18 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
             tuple(faces), args.boundary_wall_temperature,
             bool(getattr(args, "boundary_farfield_band", False)))
         inlet = rows.get(zone.name)
-        execution = boundary.build_block_execution(
-            grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
-            farfield=stream, phys=params,
-            digital=digital if zone.name == digital_zone else None)
+        if block_device is None:
+            execution = boundary.build_block_execution(
+                grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
+                farfield=stream, phys=params,
+                digital=digital if zone.name == digital_zone else None)
+        else:
+            # 执行器里提前建的 jnp 常量（远场等）也落在本块的设备上
+            with jax.default_device(block_device):
+                execution = boundary.build_block_execution(
+                    grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
+                    farfield=stream, phys=params,
+                    digital=digital if zone.name == digital_zone else None)
         if block_device is not None and execution.digital is not None:
             # 数字滤波入口的均值剖面跟着入口块走，避免闭包常量留在 0 号卡上
             execution = replace(execution, digital=replace(

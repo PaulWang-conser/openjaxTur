@@ -17,6 +17,7 @@ block stage by stage (:func:`multiblock.solve_step`).
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import jax
@@ -104,6 +105,15 @@ def _turbulence_for_cgns(args, built, order):
     return _mu_t_for_blocks(args, built, order), getattr(args, "prt", None)
 
 
+def _block_device(block):
+    """块设备上下文：装配期提前建的 jnp 常量落在块自己的设备上。
+
+    单设备（``block.device`` 是 None）用空上下文，行为与以前完全一样。
+    """
+    device = getattr(block, "device", None)
+    return nullcontext() if device is None else jax.default_device(device)
+
+
 def _mu_t_for_blocks(args, built, order):
     """逐块的涡黏回调（存盘算 mu_t 用）：每块各造一份，几何按本块取。
 
@@ -117,30 +127,33 @@ def _mu_t_for_blocks(args, built, order):
     params = physical_params(args)
     out = []
     for block in built.blocks:
-        dxs, faces = block.dxs, block.faces
-        if model == "bl":
-            out.append(turbulentModel.bl_callback(
-                block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
-                dif_bound=block.execution.band, order=order,
-                dif_axis_map=block.dif_axis_map,
-                coords=getattr(block, "coords", None)))
-        elif model == "sa":
-            out.append(turbulentModel.sa_mu_t_callback())
-        elif model == "sst":
-            out.append(turbulentModel.sst_mu_t_callback(
-                block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
-                dif_bound=block.execution.band, order=order,
-                dif_axis_map=block.dif_axis_map,
-                coords=getattr(block, "coords", None)))
-        elif model == "les-qkm":
-            out.append(turbulentModel.qkm_mu_t_callback(dxs, prt))
-        else:
-            out.append(turbulentModel.les_callback(
-                dxs, tuple(block.grid.shape[1:]), model=model, grid=block.grid,
-                params=params, faces=faces, metrics=block.metrics,
-                dif_bound=block.execution.band, order=order,
-                dif_axis_map=block.dif_axis_map,
-                coords=getattr(block, "coords", None)))
+        # 回调在装配期就把滤波宽度、壁面距离等几何量算成 jnp 常量；放到块自己的设备上建，
+        # 不让它们全部落在默认设备 0 上
+        with _block_device(block):
+            dxs, faces = block.dxs, block.faces
+            if model == "bl":
+                out.append(turbulentModel.bl_callback(
+                    block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
+                    dif_bound=block.execution.band, order=order,
+                    dif_axis_map=block.dif_axis_map,
+                    coords=getattr(block, "coords", None)))
+            elif model == "sa":
+                out.append(turbulentModel.sa_mu_t_callback())
+            elif model == "sst":
+                out.append(turbulentModel.sst_mu_t_callback(
+                    block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
+                    dif_bound=block.execution.band, order=order,
+                    dif_axis_map=block.dif_axis_map,
+                    coords=getattr(block, "coords", None)))
+            elif model == "les-qkm":
+                out.append(turbulentModel.qkm_mu_t_callback(dxs, prt))
+            else:
+                out.append(turbulentModel.les_callback(
+                    dxs, tuple(block.grid.shape[1:]), model=model, grid=block.grid,
+                    params=params, faces=faces, metrics=block.metrics,
+                    dif_bound=block.execution.band, order=order,
+                    dif_axis_map=block.dif_axis_map,
+                    coords=getattr(block, "coords", None)))
     return out
 
 
@@ -152,16 +165,17 @@ def _tur_rhs_for_cgns(args, built, order):
     params = physical_params(args)
     out = []
     for block in built.blocks:
-        common = dict(faces=block.faces, dxs=block.dxs, metrics=block.metrics,
-                      dif_bound=block.execution.band,
-                      dif_axis_map=block.dif_axis_map, order=order,
-                      coords=getattr(block, "coords", None))
-        if model == "sa":
-            out.append(turbulentModel.sa_callback(block.grid, params, **common))
-        elif model == "sst":
-            out.append(turbulentModel.sst_callback(block.grid, params, **common))
-        else:
-            out.append(turbulentModel.qkm_callback(block.grid, **common))
+        with _block_device(block):
+            common = dict(faces=block.faces, dxs=block.dxs, metrics=block.metrics,
+                          dif_bound=block.execution.band,
+                          dif_axis_map=block.dif_axis_map, order=order,
+                          coords=getattr(block, "coords", None))
+            if model == "sa":
+                out.append(turbulentModel.sa_callback(block.grid, params, **common))
+            elif model == "sst":
+                out.append(turbulentModel.sst_callback(block.grid, params, **common))
+            else:
+                out.append(turbulentModel.qkm_callback(block.grid, **common))
     return out
 
 
