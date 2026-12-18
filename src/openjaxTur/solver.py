@@ -54,10 +54,11 @@ def _inner_slice_moved(axis, grid):
 
 
 def scales_from_sizes(dims) -> tuple:
-    """由全局顶点数 (Ni, Nj, Nk) 算各方向的分裂通量尺度 s_axis = ∏_{m≠axis}(N_m - 1)。
+    """由等价单块的全局顶点数 (Ni, Nj, Nk) 算各方向的分裂通量尺度
+    s_axis = ∏_{m≠axis}(N_m - 1)。
 
-    单块按自己的网格尺寸调用，见 :func:`flux_scales_for`；多块路径按各块的尺寸
-    调用它，给参考尺度的下界校验用。
+    CGNS 网格在启动时由 :func:`multiblock._flux_scale` 调用：单 zone 用自身尺寸，
+    多 zone 用旁记的 global_vertices；直角网格见 :func:`flux_scales_for`。
     """
     return tuple(int(np.prod([dims[m] - 1 for m in range(3) if m != axis]))
                  for axis in range(3))

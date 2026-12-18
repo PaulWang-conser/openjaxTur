@@ -39,7 +39,7 @@ pip install -e .
   "physics": {"Re": 635000, "Ama": 2.25, "ref_t": 169.44, "pr": 0.7, "prt": 0.9, "turbulence": "les-dsm"},
   "numerics": {
     "scheme": "WENO7", "viscous": true, "vis_order": "CD6",
-    "flux_scale": [14400, 71040, 71040], "precision_plan": "two-float"
+    "precision_plan": "two-float"
   },
   "time": {"dt": 0.00033, "end_time": 12},
   "output": {"dir": "output", "kstep_show": 500, "kstep_save": 6000}
@@ -77,19 +77,19 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `mesh` | `format`（`cgns`）、`file`（CGNS 路径，必填） |
 | `boundary` | `wall_temperature`（必填，> 0）、`aoa`、`aoss`（度）、`farfield_band`（布尔）、`inflow`（`profile` 或 `digital_filter`）、`inflow_profile`（网格有 BCInflow 面时必填） |
 | `physics` | `Re`、`Ama`、`ref_t`（默认 288.15 K）、`pr`（0.7）、`prt`（0.9）、`turbulence`、`sst_tu`、`sst_nu_ratio`、`sa_nu_ratio` |
-| `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`flux_scale`（三轴参考尺度，必填）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
+| `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
 | `time` | `dt`（必填）、`end_time`、`restart`、`resetmean`、`restart_allow_mismatch` |
 | `output` | `dir`、`kstep_show`、`kstep_save`、`rolling_plt` |
 | `statistics` | `istride`、`time_mean` |
 | `collection` | `N_coll`、`time_coll`、`stridecoll`、`slices` |
 | `digitalfilter` | `target`、`seed`、`temperature`、`u0`、`period`、`initial` |
 
-常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--flux-scale`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
+常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
 
 ## 网格与边界约定
 
 - CGNS 网格有一个或多个 zone，每个 zone 是一个块；zone 之间的 1 对 1 连接作为接口（每个 RK 阶段交换鬼胞），支持块内周期轴。
-- `flux_scale` 是 WENO 格式 epsilon 的参考尺度：每个方向取等价单块另外两轴全局顶点数的乘积。
+- `flux_scale` 是 WENO 格式 epsilon 的参考尺度，在启动时按等价单块全局顶点数自动计算：单 zone 用自己的顶点数，多 zone 用网格旁记 `<mesh>.json` 里的 `global_vertices`，每个方向取另外两轴 `(N - 1)` 的乘积。
 - `boundary.inflow = "digital_filter"` 时必须给 `digitalfilter.target` 和 `digitalfilter.seed`，入口在 `boundary.inflow_profile` 附近脉动。
 
 ### CGNS 边条映射

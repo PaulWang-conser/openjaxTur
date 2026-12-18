@@ -56,12 +56,6 @@ def build_parser(explicit_only=False):
              "are read")
     add("--scheme", default="WENO7",
         choices=runtime_config.SCHEMES)
-    add("--flux-scale", type=float, nargs=3, default=None, metavar=("SX", "SY", "SZ"),
-        help="three-axis reference scale for the epsilon scaling (one number each for i, j, k): "
-             "the product of the "
-             "other two axes' (N-1) of the equivalent whole block's global vertex count, 100x40x40 "
-             "gives 1521 3861 3861;"
-             " required for every CGNS mesh, JSON key numerics.flux_scale")
     add("--dt", type=float, default=None,
         help="fixed time step (required; CFL adaptation is no longer offered)")
     add("--end-time", type=float, default=0.2,
@@ -129,8 +123,6 @@ def resolve_cli(parsed):
     """
     explicit = dict(parsed)
     config_path = explicit.pop("config", None)
-    if isinstance(explicit.get("flux_scale"), list):      # --flux-scale 给的三个数
-        explicit["flux_scale"] = tuple(explicit["flux_scale"])
     for negative, positive in _NEGATIVE_FLAGS:
         if explicit.pop(negative, False):
             if explicit.get(positive):

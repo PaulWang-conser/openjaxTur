@@ -37,11 +37,6 @@
     ],
     "viscous": true,
     "vis_order": "CD6",
-    "flux_scale": [
-      14400,
-      71040,
-      71040
-    ],
     "precision_plan": "two-float",
     "compile_cache": true
   },

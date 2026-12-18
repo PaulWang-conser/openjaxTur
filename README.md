@@ -39,7 +39,7 @@ A run is described by an `input.json` and a CGNS mesh:
   "physics": {"Re": 635000, "Ama": 2.25, "ref_t": 169.44, "pr": 0.7, "prt": 0.9, "turbulence": "les-dsm"},
   "numerics": {
     "scheme": "WENO7", "viscous": true, "vis_order": "CD6",
-    "flux_scale": [14400, 71040, 71040], "precision_plan": "two-float"
+    "precision_plan": "two-float"
   },
   "time": {"dt": 0.00033, "end_time": 12},
   "output": {"dir": "output", "kstep_show": 500, "kstep_save": 6000}
@@ -77,19 +77,19 @@ All keys are optional unless noted; a command-line flag overrides the JSON value
 | `mesh` | `format` (`cgns`), `file` (CGNS path, required) |
 | `boundary` | `wall_temperature` (required, > 0), `aoa`, `aoss` (degrees), `farfield_band` (bool), `inflow` (`profile` or `digital_filter`), `inflow_profile` (required when the mesh has a BCInflow face) |
 | `physics` | `Re`, `Ama`, `ref_t` (default 288.15 K), `pr` (0.7), `prt` (0.9), `turbulence`, `sst_tu`, `sst_nu_ratio`, `sa_nu_ratio` |
-| `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `viscous`, `vis_order` (`CD6`/`CD8`), `flux_scale` (three-axis reference scale, required), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
+| `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `viscous`, `vis_order` (`CD6`/`CD8`), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
 | `time` | `dt` (required), `end_time`, `restart`, `resetmean`, `restart_allow_mismatch` |
 | `output` | `dir`, `kstep_show`, `kstep_save`, `rolling_plt` |
 | `statistics` | `istride`, `time_mean` |
 | `collection` | `N_coll`, `time_coll`, `stridecoll`, `slices` |
 | `digitalfilter` | `target`, `seed`, `temperature`, `u0`, `period`, `initial` |
 
-Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--flux-scale`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
+Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
 
 ## Mesh and boundary conventions
 
 - A CGNS mesh has one or more zones. Each zone is one block; 1-to-1 connections between zones become interfaces (ghost cells exchanged every RK stage), and in-block periodic axes are supported.
-- `flux_scale` is the reference scale for the epsilon of the WENO schemes: for each axis, the product of the other two axes' global vertex count of the equivalent single block.
+- `flux_scale` is the reference scale for the epsilon of the WENO schemes, computed at startup from the equivalent single-block global vertex count: a single zone uses its own vertex count, a multi-zone mesh uses `global_vertices` from the mesh sidecar `<mesh>.json`, and each axis takes the product of the other two axes' `(N - 1)`.
 - `boundary.inflow = "digital_filter"` requires `digitalfilter.target` and `digitalfilter.seed`; the inlet fluctuates around `boundary.inflow_profile`.
 
 ### CGNS boundary condition mapping
