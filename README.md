@@ -19,13 +19,15 @@ English | [中文](README.zh.md)
 
 ## Installation
 
-Requirements: Python 3.10+, JAX (CPU or CUDA), NumPy, h5py.
+Requirements: Python 3.10+, JAX 0.4.30 or newer (CPU or CUDA), NumPy, h5py, SciPy. The solver is tested on Linux with Python 3.11 and JAX 0.4.30, 0.4.38 and 0.10.2 (CPU). On standard JAX builds without `jax.lax.fma`, the `two-float` path automatically falls back to Dekker splitting.
 
 ```bash
 pip install -e .
 ```
 
 On a GPU machine install the CUDA build of JAX first (see the JAX installation guide), then run the command above.
+
+All commands in this README use bash syntax. On Windows, run them inside WSL (a native Linux shell works the same way).
 
 ## Quick start
 
@@ -60,7 +62,7 @@ python -m openjaxTur.main --config input.json
 
 The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps.
 
-On a single GPU the job can be started in the background from WSL:
+On Linux (native or WSL), a single-GPU job can be started in the background from bash:
 
 ```bash
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
