@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 ``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
 
-**Version 1.0.** Current scope: single GPU only (multi-GPU is not supported yet), CGNS meshes only (no built-in meshes; the example case generates its mesh with a script).
+**Version 1.0.0.** Current scope: single GPU only (multi-GPU is not supported yet), CGNS meshes only (no built-in meshes; the example case generates its mesh with a script).
 
 ## Features and advantages
 
