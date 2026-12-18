@@ -1681,6 +1681,11 @@ class BlockKernels:
         self.flux = ([flux_kernel(block, vis_order, built, mu_t_fn=fn, prt=prt)
                       for block, fn in zip(built.blocks, self.mu_t_fns)]
                      if vis_order is not None else [])
+        # 融合版：同一阶段状态同时算无粘右端项和粘性通量（viscous 开着时才有）
+        self.rhs_flux = ([rhs_flux_kernel(block, built, vis_order, flux_scale, scheme, theta,
+                                          mu_t_fn=fn, prt=prt)
+                          for block, fn in zip(built.blocks, self.mu_t_fns)]
+                         if vis_order is not None else None)
         self.divergence = ([divergence_kernel(block, vis_order, built) for block in built.blocks]
                            if vis_order is not None else [])
         # 正式推进（solve_step 的 lean=True）：散度并上无粘右端项，黏性分项不落地
@@ -1897,6 +1902,71 @@ def flux_kernel(block, order, built=None, mu_t_fn=None, prt=None):
         dif_axis_map=block.dif_axis_map,
         farfield=execution.farfield, faces=block.faces, fill_state_halos=False,
         tur_state=q, **extra))
+
+
+def rhs_flux_kernel(block, built, order, flux_scale, scheme, theta, mu_t_fn=None, prt=None):
+    """一块“同一阶段状态同时算无粘右端项和粘性通量 Ev”的融合 jit。
+
+    把 :func:`inviscid_rhs` 和 :func:`viscous_fluxes` 放进同一个函数、同一个 jit：逐元素
+    算术与分开调用相同（各自仍是同一份调用），少一次宿主调度，同一个函数里 XLA 也能
+    复用 ``q`` 和度量的读取。几何量（``m``、``a``）和 :func:`flux_kernel` 一样当内层 jit
+    的实参传，不当闭包常量。返回调用签名和 ``rhs``/``flux`` 各自的一样：混合格式
+    ``(q, nodes) -> (du, ev)``，其他格式 ``q -> (du, ev)``。
+    """
+    gamma = built.gamma
+    hybrid = scheme == HYBRID_SCHEME
+    execution = block.execution
+    extra = {"mu_t_fn": mu_t_fn, "prt": prt}
+    if built is not None and block.metrics is not None:
+        m, a = _device_metrics(built, block), _device_area(built, block)
+
+        def both(q, metrics, area, nodes):
+            du = inviscid_rhs(
+                q[:5], block.grid, gamma=gamma, bcs=execution.bcs,
+                axes=block.axes, dx=block.dxs, scheme=scheme,
+                metrics=metrics, dif_bound=execution.band,
+                zero_state_ghosts=False, dif_axis_map=block.dif_axis_map,
+                farfield=execution.farfield, faces=block.faces,
+                fill_state_halos=False, flux_scale=flux_scale, theta=theta,
+                theta_field=nodes)
+            ev = viscous_fluxes(
+                q[:5], block.grid, execution.phys, bcs=execution.bcs, axes=block.axes,
+                dx=block.dxs, order=order, metrics=metrics,
+                dif_bound=execution.band, zero_state_ghosts=False,
+                dif_axis_map=block.dif_axis_map,
+                farfield=execution.farfield, faces=block.faces, fill_state_halos=False,
+                area=area, tur_state=q, **extra)
+            return du, ev
+
+        if hybrid:
+            inner = jax.jit(lambda q, metrics, area, nodes: both(q, metrics, area, nodes))
+            return lambda q, nodes: inner(q, m, a, nodes)
+        inner = jax.jit(lambda q, metrics, area: both(q, metrics, area, None))
+        return lambda q: inner(q, m, a)
+
+    def both(q, nodes):
+        du = inviscid_rhs(
+            q[:5], block.grid, gamma=gamma, bcs=execution.bcs,
+            axes=block.axes, dx=block.dxs, scheme=scheme,
+            metrics=block.metrics, dif_bound=execution.band,
+            zero_state_ghosts=False, dif_axis_map=block.dif_axis_map,
+            farfield=execution.farfield, faces=block.faces,
+            fill_state_halos=False, flux_scale=flux_scale, theta=theta,
+            theta_field=nodes)
+        ev = viscous_fluxes(
+            q[:5], block.grid, execution.phys, bcs=execution.bcs, axes=block.axes,
+            dx=block.dxs, order=order, metrics=block.metrics,
+            dif_bound=execution.band, zero_state_ghosts=False,
+            dif_axis_map=block.dif_axis_map,
+            farfield=execution.farfield, faces=block.faces, fill_state_halos=False,
+            tur_state=q, **extra)
+        return du, ev
+
+    if hybrid:
+        inner = jax.jit(lambda q, nodes: both(q, nodes))
+        return lambda q, nodes: inner(q, nodes)
+    inner = jax.jit(lambda q: both(q, None))
+    return lambda q: inner(q)
 
 
 def divergence_kernel(block, order, built=None):
@@ -2304,14 +2374,24 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
     for index in range(3):
         ready, state = (get_ready(stage, histories[index]) if inlet is not None
                         else get_ready(stage))
-        if kernels.theta_nodes is None:
+        # 混合格式：状态 halo 到位后先算节点 θ（内区 + 沿接口换来的一层），三个方向共用
+        nodes = None if kernels.theta_nodes is None else kernels.theta_nodes(state)
+        fused = getattr(kernels, "rhs_flux", None)
+        if fused is not None:
+            # 同一阶段状态一次算出无粘右端项和粘性通量（少一次宿主调度）
+            if nodes is None:
+                both = [fn(q) for fn, q in zip(fused, state)]
+            else:
+                both = [fn(q, field) for fn, q, field in zip(fused, state, nodes)]
+            du = [item[0] for item in both]
+            own = [item[1] for item in both]
+        elif nodes is None:
             du = [rhs(q) for rhs, q in zip(kernels.rhs, state)]
         else:
-            # 混合格式：状态 halo 到位后先算节点 θ（内区 + 沿接口换来的一层），三个方向共用
-            nodes = kernels.theta_nodes(state)
             du = [rhs(q, field) for rhs, q, field in zip(kernels.rhs, state, nodes)]
         if kernels.vis_order is not None:
-            own = [flux(q) for flux, q in zip(kernels.flux, state)]
+            if fused is None:
+                own = [flux(q) for flux, q in zip(kernels.flux, state)]
             moved = swap_all(own)
             if lean:
                 # 散度的 jit 直接输出合计的右端项，黏性分项不落地
