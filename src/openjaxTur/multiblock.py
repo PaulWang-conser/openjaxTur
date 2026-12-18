@@ -35,6 +35,7 @@ from __future__ import annotations
 import inspect
 import json
 import numbers
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -46,7 +47,8 @@ import numpy as np
 
 from . import boundary, config, device_assign, digitalfilter, inflow, mesh, runtime_config
 from .axes import AXIS_NAMES, SIDES, side_axis
-from .boundary import LAP, NVARS, PERIODIC, WALL, MeshInfo
+from .boundary import (HALO_COPY, HALO_PERIODIC, LAP, NVARS, PERIODIC, WALL,
+                       MeshInfo, face_halo_mode)
 from .cases import (check_inlet_profile, external_flow_faces, free_stream,
                     inlet_profile, physical_params)
 from .errors import SetupError
@@ -822,7 +824,7 @@ def _inlet_sides(topology) -> dict[str, list[str]]:
     return inlets
 
 
-def _digital_inlet(args, topology, inlets, rows, coords, params):
+def _digital_inlet(args, topology, inlets, rows, coords, params, zone_devices=None):
     """数字滤波入口的装配：校验网格和入口面，
     从补了鬼胞的坐标里逐点取入口的几何（法向间距、沿展向的累计弧长、展向周期、鬼胞间距），
     读目标列文件并核对它的高度，组出那一块的 :class:`digitalfilter.Inlet`。配置的错都报
@@ -993,7 +995,10 @@ def _digital_inlet(args, topology, inlets, rows, coords, params):
         "mean": digitalfilter.fingerprint(mean),
         "params": digitalfilter.fingerprint(u0, chi, params.gamma, params.Ama),
     }
-    return digitalfilter.Inlet(plan=plan, mean=jnp.asarray(mean),
+    device = None if zone_devices is None else zone_devices.get(zone.name)
+    mean_array = (jnp.asarray(mean) if device is None
+                  else jax.device_put(np.ascontiguousarray(mean), device))
+    return digitalfilter.Inlet(plan=plan, mean=mean_array,
                                identity=identity, gamma=params.gamma, ama=params.Ama,
                                temperature=chi, stream=stream), zone.name
 
@@ -1164,8 +1169,15 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
     4. 取出物理面和块内周期面，按规范的六侧顺序交给 ``build_block_execution``。
     """
     params = physical_params(args)
-    stream = free_stream(getattr(args, "boundary_aoa", 0.0),
-                         getattr(args, "boundary_aoss", 0.0), params)
+    block_devices, parallel_info = _block_devices(topology, args)
+    first_device = None if block_devices is None else block_devices[0]
+    with nullcontext() if first_device is None else jax.default_device(first_device):
+        raw_stream = free_stream(getattr(args, "boundary_aoa", 0.0),
+                                 getattr(args, "boundary_aoss", 0.0), params)
+    stream_host = np.ascontiguousarray(np.asarray(raw_stream))
+    stream_default = raw_stream if block_devices is None else None
+    zone_devices = (None if block_devices is None
+                    else {zone.name: dev for zone, dev in zip(topology.zones, block_devices)})
     inlets = _inlet_sides(topology)
     check_inlet_profile(args, bool(inlets))
     sources = getattr(args, "config_sources", None)
@@ -1210,34 +1222,38 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
     # 入口块（恰好一块有 i− 入口）带 digital，别的块照旧。没选时两个都是 None，装配的其余
     # 部分和以前完全一样。放在算度量以前：入口鬼胞层序的检查（退化列、交出去的场）比网格
     # 检查更具体，先报它。
-    digital, digital_zone = (_digital_inlet(args, topology, inlets, rows, coords, params)
-                             if getattr(args, "boundary_inflow", None) == "digital_filter"
-                             else (None, None))
+    digital, digital_zone = (
+        _digital_inlet(args, topology, inlets, rows, coords, params, zone_devices=zone_devices)
+        if getattr(args, "boundary_inflow", None) == "digital_filter"
+        else (None, None))
 
     metrics = {}
-    for zone in topology.zones:
+    for number, zone in enumerate(topology.zones):
+        zone_device = None if block_devices is None else block_devices[number]
         flags = tuple(0 if face.kind == INTERFACE else 1
                       for axis in range(3) for face in sides(zone.name, axis))
         # 块内周期轴要传下去：度量鬼层在周期轴上取对侧内区（不是复制本侧边界点）。
         # 不传的话 compute_metrics_from_coords 吃缺省 (True, False, True)，对任意拓扑都不可靠。
         in_block = periodic_axis[zone.name]
-        metrics[zone.name] = {
-            key: np.array(value) for key, value in compute_metrics_from_coords(
+        with nullcontext() if zone_device is None else jax.default_device(zone_device):
+            computed = compute_metrics_from_coords(
                 coords[zone.name], (1.0, 1.0, 1.0), 6,
                 side_flags=(flags[0:2], flags[2:4], flags[4:6]),
                 periodic=in_block,
                 # 坐标鬼层已做节点式周期延拓，块内周期轴的边界带改走中心差分（缝旁 4 层六阶）。
                 periodic_central=any(in_block),
-                where=f"block {zone.name!r}").items()}
+                where=f"block {zone.name!r}")
+        metrics[zone.name] = {key: np.array(value) for key, value in computed.items()}
     for table in tables:
         for key in METRIC_KEYS:
             metrics[table.interface.zone][key][tuple(table.slots)] = (
                 metrics[table.interface.donor_zone][key][tuple(table.sources)])
 
     blocks = []
-    block_devices, parallel_info = _block_devices(topology, args)
     for number, zone in enumerate(topology.zones):
         block_device = None if block_devices is None else block_devices[number]
+        block_stream = (stream_default if block_device is None
+                        else jax.device_put(stream_host, block_device))
         grid = Grid(*zone.vertex_size, nvars=_zone_nvars(zone),
                 turbulence=_zone_model(zone))
         faces = []
@@ -1256,14 +1272,14 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
         if block_device is None:
             execution = boundary.build_block_execution(
                 grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
-                farfield=stream, phys=params,
+                farfield=block_stream, phys=params,
                 digital=digital if zone.name == digital_zone else None)
         else:
             # 执行器里提前建的 jnp 常量（远场等）也落在本块的设备上
             with jax.default_device(block_device):
                 execution = boundary.build_block_execution(
                     grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
-                    farfield=stream, phys=params,
+                    farfield=block_stream, phys=params,
                     digital=digital if zone.name == digital_zone else None)
         if block_device is not None and execution.digital is not None:
             # 数字滤波入口的均值剖面跟着入口块走，避免闭包常量留在 0 号卡上
@@ -1273,12 +1289,12 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
         # ρν̃、SST 的 ρk/ρω）。不补的话那几行是 0，SST 的 mu_t = ρk/ω 恒为 0、
         # 输运方程从零起步，与内置网格（cases._pad_transport）的口径不一致。
         if block_device is None:
-            initial = _pad_block_transport(grid, stream, params,
+            initial = _pad_block_transport(grid, block_stream, params,
                                            coords.get(zone.name))
         else:
             # 初场直接落在本块的设备上，不在默认设备上再留一份
             with jax.default_device(block_device):
-                initial = _pad_block_transport(grid, stream, params,
+                initial = _pad_block_transport(grid, block_stream, params,
                                                coords.get(zone.name))
         blocks.append(Block(
             name=zone.name, grid=grid, dxs=(1.0, 1.0, 1.0), axes=(0, 1, 2),
@@ -1440,6 +1456,8 @@ def attach_boundaries(built: BlockSet, topology, boundary) -> BlockSet:
     for block in built.blocks:
         info = _block_info(topology, block)
         mask = _rights(topology, block, info)
+        if block.device is not None:
+            mask = jax.device_put(mask, block.device)
         checked = _checked_callback(boundary, f"the library boundary function on block {block.name}")
         callbacks.append(lambda q, _info=info, _mask=mask, _call=checked: _merge(_call(q, _info), q, _mask))
     return _attach(built, topology, callbacks)
@@ -1488,6 +1506,8 @@ def attach_script_boundaries(built: BlockSet, topology, args) -> BlockSet:
     callbacks = []
     for block, info in zip(built.blocks, infos):
         mask = _rights(topology, block, info)
+        if block.device is not None:
+            mask = jax.device_put(mask, block.device)
         call = _checked_callback(apply_one,
                                  f"bc_apply of special boundary script {name} on block {block.name}")
         callbacks.append(lambda q, _call=call, _info=info, _mask=mask: _merge(_call(q, _info), q, _mask))
@@ -1673,6 +1693,7 @@ class BlockKernels:
         # 三段式混合差分的传感器：阶段层把各块状态换成节点 θ 场；其他格式是 None
         self.theta_nodes = plain.theta_nodes
         self.q1, self.q2, self.q3, self.swap = plain.q1, plain.q2, plain.q3, plain.swap
+        self.swap_ev = plain.swap_ev
         # 两种 FP32 模式都走增量形式（two-float 用 pair 状态，fp32-exact-coeff 用单 FP32 + 精确系数）
         self.q1d, self.q2d, self.q3d = plain.q1d, plain.q2d, plain.q3d
         # 普通切口层的同步（挂了回调时才有）：各块准备好以后、交换以前走一步
@@ -1713,6 +1734,19 @@ class BlockKernels:
         # Inlet，没有就是 None。solve_step 只给这一块传各阶段的入口历史。
         self.digital = next((block.execution.digital for block in built.blocks
                              if block.execution.digital is not None), None)
+        self.has_callback = any(getattr(block.execution, "callback", None) is not None
+                                for block in built.blocks)
+        pure_local_mu_t = (
+            all(fn is None for fn in self.mu_t_fns)
+            or all(getattr(block.grid, "turbulence", None) in ("bl", "les-sm")
+                   for block in built.blocks))
+        self.reads_corner_ghosts = bool(self.tur_rhs) or (
+            vis_order is not None and not pure_local_mu_t)
+        self.refresh_corner = tuple(
+            bool(block.prepare)
+            and len(block.faces) < len(SIDES)
+            and any(face_halo_mode(face) in (HALO_PERIODIC, HALO_COPY) for face in block.faces)
+            for block in built.blocks)
 
 
 # 当前算例的湍流模型名，由 :func:`set_turbulence_model` 在装配块集以前设置。
@@ -1808,17 +1842,29 @@ def _device_key(device) -> tuple | None:
 
 def _to_device(value, dtype, device):
     """把主机或默认设备上的数组按 dtype 放到块自己的设备上。"""
-    array = jnp.asarray(value, dtype=dtype)
-    return array if device is None else jax.device_put(array, device)
+    if device is None:
+        return jnp.asarray(value, dtype=dtype)
+    if isinstance(value, np.ndarray):
+        return jax.device_put(np.ascontiguousarray(value, dtype=np.dtype(dtype)), device)
+    with jax.default_device(device):
+        array = jnp.asarray(value, dtype=dtype)
+    if isinstance(array, jax.Array) and array.devices() == {device}:
+        return array
+    return jax.device_put(array, device)
 
 
 def _put_state(value, device):
     """把一块的守恒量放到块设备上并确保 FP32；device=None 时沿用默认设备路径。"""
     if device is None:
         return jnp.asarray(value, dtype=jnp.float32)
+    if isinstance(value, jax.Array) and value.dtype == jnp.float32 and value.devices() == {device}:
+        return value
     if isinstance(value, np.ndarray):
         return jax.device_put(np.ascontiguousarray(value, dtype=np.float32), device)
-    array = jnp.asarray(value, dtype=jnp.float32)
+    with jax.default_device(device):
+        array = jnp.asarray(value, dtype=jnp.float32)
+    if isinstance(array, jax.Array) and array.devices() == {device}:
+        return array
     return jax.device_put(array, device)
 
 
@@ -2069,19 +2115,27 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
     # 仍用整轮一个 jit，和原来的单设备路径一致
     multi_device = len({(d.platform, d.id) for d in devices if d is not None}) > 1
 
-    def mover(plan):
+    def mover(plan, *, donate=False):
         """把一组 (接收块号, 供体块号, 槽下标, 源下标) 编成一个函数：每条写入从供体的
         快照读、往接收块写，返回新的各块状态。单设备时整轮编成一个 jit：接口多、块小时，
         逐条在 jit 外做会被宿主开销压倒。
 
-        多设备时按设备合并（每轮交换的 jit 调用从「每条表 2 个」降到约「同卡 1 个 +
-        源卡数 + 目标卡数」）：同设备的接口并成该卡上一个 jit，入参是该卡的块状态；
-        跨设备的每张源卡用一个 gather jit 一次取齐全部出口，逐出口 device_put 到目标卡，
-        每张目标卡用一个 scatter jit 一次写完该卡的全部入口。读的都仍是交换前的快照。
-        没有写入时原样返回（互不相连的块没有交换表）。"""
+        多设备时按设备合并：跨设备的每张源卡用一个 gather jit 一次取齐全部出口（同一对
+        源卡→目标卡的多条切口合并成一次连续传输），再在每张目标卡上用一个 apply jit
+        一次完成卡内接口与跨卡入口的写入。读的都仍是交换前的快照；一次性临时场（``Ev`` 与
+        混合格式 ``θ``）开启 ``donate=True`` 原地复用被写入的接收缓冲。"""
         if not multi_device:
-            plan = [(recv, give, jnp.asarray(slots), jnp.asarray(sources))
-                    for recv, give, slots, sources in plan]
+            single_device = next((d for d in devices if d is not None), None)
+            if single_device is None:
+                plan = [(recv, give, jnp.asarray(slots), jnp.asarray(sources))
+                        for recv, give, slots, sources in plan]
+            else:
+                plan = [(recv, give,
+                         jax.device_put(np.ascontiguousarray(slots), single_device),
+                         jax.device_put(np.ascontiguousarray(sources), single_device))
+                        for recv, give, slots, sources in plan]
+            donate_argnums = (tuple(sorted({recv for recv, _, _, _ in plan}))
+                              if donate else ())
 
             def move(*states):                     # 读的都是交换前的快照
                 out = list(states)
@@ -2089,7 +2143,7 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
                     out[recv] = out[recv].at[(slice(None),) + tuple(slots)].set(
                         states[give][(slice(None),) + tuple(sources)])
                 return tuple(out)
-            return jax.jit(move)
+            return jax.jit(move, donate_argnums=donate_argnums)
         if any(device is None for device in devices):
             raise SetupError("a multi-device block set has blocks without a device")
         device_list = []
@@ -2104,10 +2158,10 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
             blocks_on[device_slot[(device.platform, device.id)]].append(number)
 
         def rows_on(rows, device):
-            return tuple(jax.device_put(np.asarray(row), device) for row in rows)
+            return tuple(jax.device_put(np.ascontiguousarray(row), device) for row in rows)
 
         local_plan = [[] for _ in device_list]
-        cross = []                      # (收块号, 供块号, 目标卡, 源卡, 槽行, 源行)
+        cross = []                      # (收块号, 供块号, 目标卡, 源卡, 槽行, 源行, 点数)
         for recv, give, slots, sources in plan:
             dst, src = devices[recv], devices[give]
             rdev = device_slot[(dst.platform, dst.id)]
@@ -2117,83 +2171,112 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
             if rdev == gdev:
                 local_plan[rdev].append((recv, give, slot_rows, source_rows))
             else:
-                cross.append((recv, give, rdev, gdev, slot_rows, source_rows))
+                length = int(np.asarray(sources[0]).shape[0])
+                cross.append((recv, give, rdev, gdev, slot_rows, source_rows, length))
 
-        local_jits = []
-        for dev_id, entries in enumerate(local_plan):
-            if not entries:
-                local_jits.append(None)
-                continue
-            members = blocks_on[dev_id]
-            pos = {block: place for place, block in enumerate(members)}
-            table = tuple((pos[recv], pos[give], slot_rows, source_rows)
-                          for recv, give, slot_rows, source_rows in entries)
-
-            def local_fn(*states, _table=table):
-                out = list(states)
-                for recv, give, slot_rows, source_rows in _table:
-                    out[recv] = out[recv].at[(slice(None),) + slot_rows].set(
-                        states[give][(slice(None),) + source_rows])
-                return tuple(out)
-            local_jits.append(jax.jit(local_fn))
-
+        packet_of = {}                  # cross 下标 → ((源卡, 目标卡), start, stop)
         gather_jits = []
-        for dev_id in range(len(device_list)):
-            numbers = [number for number, item in enumerate(cross) if item[3] == dev_id]
+        for gdev in range(len(device_list)):
+            numbers = [number for number, item in enumerate(cross) if item[3] == gdev]
             if not numbers:
                 gather_jits.append(None)
                 continue
-            members = blocks_on[dev_id]
+            members = blocks_on[gdev]
             pos = {block: place for place, block in enumerate(members)}
-            table = tuple((pos[cross[number][1]], cross[number][5]) for number in numbers)
+            by_dst = {}
+            for number in numbers:
+                by_dst.setdefault(cross[number][2], []).append(number)
+            dst_devs = tuple(by_dst)
+            groups = []
+            for rdev, group in by_dst.items():
+                key = (gdev, rdev)
+                if len(group) == 1:
+                    only = group[0]
+                    packet_of[only] = (key, None, None)
+                    groups.append(((pos[cross[only][1]], cross[only][5]),))
+                else:
+                    offset = 0
+                    entries = []
+                    for number in group:
+                        length = cross[number][6]
+                        packet_of[number] = (key, offset, offset + length)
+                        offset += length
+                        entries.append((pos[cross[number][1]], cross[number][5]))
+                    groups.append(tuple(entries))
+            groups = tuple(groups)
 
-            def gather_fn(*states, _table=table):
-                return tuple(states[place][(slice(None),) + source_rows]
-                             for place, source_rows in _table)
-            gather_jits.append((jax.jit(gather_fn), numbers))
+            def gather_fn(*states, _groups=groups):
+                out = []
+                for group in _groups:
+                    if len(group) == 1:
+                        place, source_rows = group[0]
+                        out.append(states[place][(slice(None),) + source_rows])
+                    else:
+                        out.append(jnp.concatenate(
+                            [states[place][(slice(None),) + source_rows]
+                             for place, source_rows in group],
+                            axis=-1))
+                return tuple(out)
+            gather_jits.append((jax.jit(gather_fn), dst_devs))
 
-        scatter_jits = []
-        for dev_id in range(len(device_list)):
-            numbers = [number for number, item in enumerate(cross) if item[2] == dev_id]
-            if not numbers:
-                scatter_jits.append(None)
+        apply_jits = []
+        for rdev in range(len(device_list)):
+            local_entries = local_plan[rdev]
+            cross_numbers = [number for number, item in enumerate(cross) if item[2] == rdev]
+            if not local_entries and not cross_numbers:
+                apply_jits.append(None)
                 continue
-            members = blocks_on[dev_id]
+            members = blocks_on[rdev]
             pos = {block: place for place, block in enumerate(members)}
-            table = tuple((pos[cross[number][0]], cross[number][4]) for number in numbers)
+            local_table = tuple((pos[recv], pos[give], slot_rows, source_rows)
+                                for recv, give, slot_rows, source_rows in local_entries)
+            in_keys = []
+            key_pos = {}
+            cross_list = []
+            for number in cross_numbers:
+                key, start, stop = packet_of[number]
+                if key not in key_pos:
+                    key_pos[key] = len(in_keys)
+                    in_keys.append(key)
+                cross_list.append((pos[cross[number][0]], cross[number][4],
+                                   key_pos[key], start, stop))
+            cross_table = tuple(cross_list)
+            donate_argnums = (
+                tuple(sorted({recv for recv, _, _, _ in local_table}
+                             | {recv for recv, _, _, _, _ in cross_table}))
+                if donate else ())
 
-            def scatter_fn(*args, _count=len(members), _table=table):
-                states, values = args[:_count], args[_count:]
+            def apply_fn(*args, _count=len(members), _local=local_table, _cross=cross_table):
+                states, incoming = args[:_count], args[_count:]
                 out = list(states)
-                for value, (recv, slot_rows) in zip(values, _table):
+                for recv, give, slot_rows, source_rows in _local:
+                    out[recv] = out[recv].at[(slice(None),) + slot_rows].set(
+                        states[give][(slice(None),) + source_rows])
+                for recv, slot_rows, pkt, start, stop in _cross:
+                    value = incoming[pkt] if start is None else incoming[pkt][..., start:stop]
                     out[recv] = out[recv].at[(slice(None),) + slot_rows].set(value)
                 return tuple(out)
-            scatter_jits.append((jax.jit(scatter_fn), numbers))
+            apply_jits.append((jax.jit(apply_fn, donate_argnums=donate_argnums),
+                               tuple(in_keys)))
 
         def move(*states):                         # 读的都是交换前的快照
+            packets = {}
+            for gdev, item in enumerate(gather_jits):
+                if item is None:
+                    continue
+                jit, dst_devs = item
+                parts = jit(*[states[block] for block in blocks_on[gdev]])
+                for rdev, part in zip(dst_devs, parts):
+                    packets[(gdev, rdev)] = jax.device_put(part, device_list[rdev])
             out = list(states)
-            for dev_id, jit in enumerate(local_jits):
-                if jit is None:
-                    continue
-                updated = jit(*[states[block] for block in blocks_on[dev_id]])
-                for block, value in zip(blocks_on[dev_id], updated):
-                    out[block] = value
-            values = [None] * len(cross)
-            for dev_id, item in enumerate(gather_jits):
+            for rdev, item in enumerate(apply_jits):
                 if item is None:
                     continue
-                jit, numbers = item
-                parts = jit(*[states[block] for block in blocks_on[dev_id]])
-                for number, part in zip(numbers, parts):
-                    values[number] = jax.device_put(part, devices[cross[number][0]])
-            for dev_id, item in enumerate(scatter_jits):
-                if item is None:
-                    continue
-                jit, numbers = item
-                args = ([out[block] for block in blocks_on[dev_id]]
-                        + [values[number] for number in numbers])
+                jit, in_keys = item
+                args = ([states[block] for block in blocks_on[rdev]]
+                        + [packets[key] for key in in_keys])
                 updated = jit(*args)
-                for block, value in zip(blocks_on[dev_id], updated):
+                for block, value in zip(blocks_on[rdev], updated):
                     out[block] = value
             return tuple(out)
         return move
@@ -2222,7 +2305,8 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
         # 交换表的下标按 LAP 个鬼胞写；θ 场每轴只有一层鬼节点，整体挪 1 − LAP
         shift = 1 - LAP
         swap_theta = mover([(where[t.interface.zone], where[t.interface.donor_zone],
-                             t.slots + shift, t.sources + shift) for t in built.theta_tables])
+                             t.slots + shift, t.sources + shift) for t in built.theta_tables],
+                           donate=True)
 
         def theta_fn(states):
             padded = [theta(q) for theta, q in zip(theta_of, states)]
@@ -2230,7 +2314,8 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
 
     return SimpleNamespace(prepare=prepare, rhs=rhs, q1=q1, q2=q2, q3=q3,
                            q1d=q1d, q2d=q2d, q3d=q3d, theta_nodes=theta_fn,
-                           swap=mover(swap_plan), sync=mover(sync_plan))
+                           swap=mover(swap_plan), swap_ev=mover(swap_plan, donate=True),
+                           sync=mover(sync_plan))
 
 
 def compile_blocks(built: BlockSet, flux_scale, vis_order=None,
@@ -2266,7 +2351,8 @@ def compile_blocks(built: BlockSet, flux_scale, vis_order=None,
 
 
 def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
-               audit=False, inlet=None, lean=False, lo=None) -> StepTrace:
+               audit=False, inlet=None, lean=False, lo=None,
+               prepared_input=False) -> StepTrace:
     """推进一个整步，返回这一步各个阶段的量。
 
     每个阶段按固定顺序：各块从自己的原始阶段态出发完成物理准备；全块都准备好后，
@@ -2325,11 +2411,12 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
         if digital.temperature != 0.0:
             cold = digitalfilter.temperature_count(bad_mid, bad_end)
 
-    def swap_all(pieces):
+    def swap_all(pieces, *, ev=False):
         """全块同步交换一次，守恒量和 ``Ev`` 都走这里，读的都是交换前的快照。jit
         路径整轮编成一个函数；急切路径按 ``tables`` 的顺序。"""
         if order is None:
-            return list(kernels.swap(*pieces))
+            fn = getattr(kernels, "swap_ev", kernels.swap) if ev else kernels.swap
+            return list(fn(*pieces))
         swapped = exchange(tables, dict(zip(names, pieces)),
                            devices=dict(zip(names, kernels.devices)))
         return [swapped[name] for name in names]
@@ -2372,8 +2459,26 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
     force, viscous, fluxes, prepared, audits = [], [], [], [], []
     stage, first, second = raw, None, None
     for index in range(3):
-        ready, state = (get_ready(stage, histories[index]) if inlet is not None
-                        else get_ready(stage))
+        if (index == 0 and lean and prepared_input
+                and not getattr(kernels, "has_callback", False) and order is None):
+            # 上一步末尾已做过完整的 prepare + swap_all：所有面鬼层与邻块内区已完全一致，
+            # 跨块/跨卡的 swap_all 在此恒为幂等操作。仅对带跨方向角鬼层读取的模型刷新本地
+            # 周期/外推面，把上一步换来的接口鬼层同步到棱角区域。
+            if getattr(kernels, "reads_corner_ghosts", True):
+                history = histories[0] if inlet is not None else None
+                state = [
+                    (prepare(q, history) if (n == digital_block and history is not None)
+                     else prepare(q))
+                    if (refresh and prepare is not None) else q
+                    for n, (refresh, prepare, q) in enumerate(
+                        zip(kernels.refresh_corner, kernels.prepare, stage))
+                ]
+            else:
+                state = stage
+            ready = state
+        else:
+            ready, state = (get_ready(stage, histories[index]) if inlet is not None
+                            else get_ready(stage))
         # 混合格式：状态 halo 到位后先算节点 θ（内区 + 沿接口换来的一层），三个方向共用
         nodes = None if kernels.theta_nodes is None else kernels.theta_nodes(state)
         fused = getattr(kernels, "rhs_flux", None)
@@ -2392,7 +2497,7 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
         if kernels.vis_order is not None:
             if fused is None:
                 own = [flux(q) for flux, q in zip(kernels.flux, state)]
-            moved = swap_all(own)
+            moved = swap_all(own, ev=True)
             if lean:
                 # 散度的 jit 直接输出合计的右端项，黏性分项不落地
                 du = [total(ev, q) for total, ev, q in zip(kernels.divergence_sum, moved, du)]
@@ -2413,7 +2518,7 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
             # (du_k, du_omega). The callback returns a tuple (or a single field for
             # one transport variable); rows are written starting at index 5.
             for number, fn in enumerate(kernels.tur_rhs):
-                full = jnp.zeros(state[number].shape, dtype=du[number].dtype)
+                full = jnp.zeros_like(state[number], dtype=du[number].dtype)
                 full = full.at[:du[number].shape[0]].set(du[number])
                 extra = fn(state[number], dt)
                 if not isinstance(extra, (tuple, list)):
@@ -2702,8 +2807,12 @@ def _flux_scale(mesh, meta) -> tuple[float, float, float]:
 def _check_config(args) -> None:
     """配置层面的要求：输出间隔为正，壁温为正。"""
     sources = getattr(args, "config_sources", None)
-    for name in ("kstep_show", "kstep_save"):
-        if getattr(args, name, 0) <= 0:
+    for name in ("kstep_show", "kstep_save", "kstep_check"):
+        default = 1 if name == "kstep_check" else 0
+        value = getattr(args, name, default)
+        if name == "kstep_check" and value is None:
+            value = 1
+        if value <= 0:
             raise runtime_config.ConfigError(runtime_config.blame(
                 sources, name, f"the output interval {name} must be positive, "
                                f"got {getattr(args, name)}"))

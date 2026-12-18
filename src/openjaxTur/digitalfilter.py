@@ -796,6 +796,7 @@ def _is_integer(value) -> bool:
     return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
 
 
+@jax.jit
 def temperature_count(bad_mid, bad_end):
     """把中点和终点两份入口面上的温度标记 ``(2, nj, nk)`` 归成两个标量：非法点的个数、第一个
     非法点在这两份里展平的位置（个数为 0 时位置没有意义）。在 jit 里做，推进循环拿到以后

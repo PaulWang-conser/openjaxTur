@@ -163,6 +163,10 @@ def primitive_field(cons, grid, phys):
 
 def conservative_of(field, phys):
     """读回用：原始变量 (5, nk, nj, ni) 换成守恒量，第一根轴依次是 ρ、ρu、ρv、ρw、ρE。"""
+    if isinstance(field, np.ndarray):
+        rho, u, v, w, T = field[0], field[1], field[2], field[3], field[4]
+        return np.stack([rho, rho * u, rho * v, rho * w,
+                         rho * (phys.Cv * T + 0.5 * (u * u + v * v + w * w))], axis=0)
     from .cases import cons_from_state
     return cons_from_state(
         {"rho": field[0], "u": field[1], "v": field[2], "w": field[3], "T": field[4]}, phys)
@@ -1065,10 +1069,7 @@ def restore_run(args, blocks, params, *, single=False, mesh=None, identity=None,
         inner = block.grid.inner()
         if lo_fields is not None:
             wide_prim = field.astype(np.float64) + lo_fields[index].astype(np.float64)
-            from .cases import cons_from_state
-            wide = np.asarray(cons_from_state(
-                {"rho": wide_prim[0], "u": wide_prim[1], "v": wide_prim[2],
-                 "w": wide_prim[3], "T": wide_prim[4]}, params), dtype=np.float64)
+            wide = np.asarray(conservative_of(wide_prim, params), dtype=np.float64)
             hi5 = wide.astype(np.float32)
             lo5 = (wide - hi5.astype(np.float64)).astype(np.float32)
             own[(slice(0, 5),) + inner[1:]] = hi5

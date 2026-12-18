@@ -34,7 +34,7 @@ def check_nan(cons):
     return bool((~jnp.isfinite(jnp.asarray(cons))).any())
 
 
-def invalid_point(field, *, conservative=False, gamma=1.4, wide=None):
+def invalid_point(field, *, conservative=False, gamma=1.4, wide=None, device=None):
     """内区的一块场里第一个非法点；都合法返回 None。
 
     非法 = 不是有限数，或密度不大于 0，或温度不大于 0。``field`` 是 (5, nk, nj, ni)：
@@ -73,6 +73,8 @@ def invalid_point(field, *, conservative=False, gamma=1.4, wide=None):
         return (f"at (k, j, i) = ({k}, {j}, {i}): rho = {float(host[0, k, j, i])!r}, "
                 f"T = {float(host[4, k, j, i])!r}")
 
+    from contextlib import nullcontext
+    import jax
     import jax.numpy as jnp
 
     from .schemes import split_thermo
@@ -83,7 +85,11 @@ def invalid_point(field, *, conservative=False, gamma=1.4, wide=None):
         d, _, _, _, E, vv2, p, cc = split_thermo(q, gamma)
         return ~(jnp.isfinite(p) & (p > 0) & jnp.isfinite(cc)), d * (E - 0.5 * vv2)
 
-    values = jnp.asarray(field)       # 守恒量这一遍在显卡上算：求解器拿到的就是这一份
+    if device is not None and isinstance(field, np.ndarray):
+        values = jax.device_put(np.ascontiguousarray(field), device)
+    else:
+        with nullcontext() if device is None else jax.default_device(device):
+            values = jnp.asarray(field)       # 守恒量这一遍在显卡上算：求解器拿到的就是这一份
     wide = values.astype(jnp.float64) if config.wide_enabled() else values
     bad, hot = unusable(wide)
     bad = bad | ~(jnp.isfinite(wide).all(axis=0) & (wide[0] > 0))

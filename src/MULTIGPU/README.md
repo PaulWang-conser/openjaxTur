@@ -17,32 +17,30 @@
 ## 2. 现有代码结构（与多 GPU 相关的部分）
 
 - `multiblock.py`：
-  - `Topology` / `Interface`（`multiblock.py:74`、`109`）：块（zone）与 1-to-1 接口
+  - `Topology` / `Interface`（`multiblock.py:76`、`111`）：块（zone）与 1-to-1 接口
     （`zone`、`donor_zone`、`points` 等）；块间邻接图可直接从 `Topology.interfaces` 得到。
-  - `Block`（`multiblock.py:532`）：每块持有 `grid`、`coords`、`metrics`、`faces`、
+  - `Block`（`multiblock.py:534`）：每块持有 `grid`、`coords`、`metrics`、`faces`、
     `execution`、`cons0` 等。
-  - `Exchange`（`multiblock.py:510`）与 `exchange()`（`multiblock.py:1497`）：接口鬼胞
+  - `Exchange`（`multiblock.py:512`）与 `exchange()`（`multiblock.py:1517`）：接口鬼胞
     交换表，`slots`/`sources` 是 (3, N) 下标；守恒量、`Ev`、θ 共用。
-  - `BlockKernels`（`multiblock.py:1580`）：按块编译的 `prepare`、`rhs`、`flux`、
-    `divergence_sum`、`q1d/q2d/q3d`，以及跨全部块的 `swap`、`sync`、`theta_nodes`
-    （`_plain_kernels` 里的 `mover`，`multiblock.py:2002`）。
-  - `solve_step()`（`multiblock.py:2198`）：宿主端逐阶段调度：各块 prepare → 全块交换
-    守恒量鬼胞 → 各块无粘 RHS → （粘性）各块 flux → 全块交换 Ev → 各块散度并累加 →
-    湍流/源项 → RK 组合。多块正式推进走这条宿主端路径（`lean=True`）。
-  - `whole_step()`（`multiblock.py:2407`）：只有单块（无接口）时把整个 `solve_step`
+  - `BlockKernels`（`multiblock.py:1600`）：按块编译的 `prepare`、`rhs`、`flux`、`rhs_flux`、
+    `divergence_sum`、`q1d/q2d/q3d`，以及跨全部块的 `swap`、`swap_ev`、`sync`、`theta_nodes`
+    （`_plain_kernels` 里的 `mover`，`multiblock.py:2118`）。
+  - `solve_step()`（`multiblock.py:2353`）：宿主端逐阶段调度：各块 prepare → 全块交换
+    守恒量鬼胞 → 各块无粘 RHS / 粘性通量（`rhs_flux`） → 全块交换 Ev → 各块散度并累加 →
+    湍流/源项 → RK 组合。多块正式推进走这条宿主端路径（`lean=True`，第 2 步起开启
+    `prepared_input=True` 省去首阶段幂等的跨块守恒量交换）。
+  - `whole_step()`（`multiblock.py:2592`）：只有单块（无接口）时把整个 `solve_step`
     编成一个 jit。
-  - `_device_metrics()` / `_device_area()`（`multiblock.py:1820` / `1839`）：
-    `jnp.asarray(...)` 放一份度量/面积到默认设备并缓存在 `built.device`（缓存键目前没有设备）。
+  - `_device_metrics()` / `_device_area()`（`multiblock.py:1871` / `1890`）：
+    直接通过 `_to_device` 放一份度量/面积到块所属设备并缓存在 `built.device`（缓存键带设备）。
 - `runner.py`：
-  - `_start_multi()`（`runner.py:522`）：装配块、挂回调、编译、构造 `StartedRun`；
+  - `_start_multi()`（`runner.py:535`）：装配块、挂回调、编译、构造 `StartedRun`；
     单块走 `whole_step`，多块走 `solve_step`（`_pair_multi`，`runner.py:235`）。
-  - `_device_line()`（`runner.py:439`）只打印 `jax.devices()[0]`。
-  - 续算起点（`runner.py:279` 附近）现在是 NumPy 留在主机上，等第一次取步再上传；
-    多 GPU 下需要按块放到各自设备。
-- 构建阶段生成的设备数组：数字滤波 `Inlet`（`multiblock.py:825` 的
-  `mean=jnp.asarray(mean)`，`digitalfilter.py:132`）在装配时就落在默认设备上；
-  `plan` 内的数组由 `digitalfilter.build_plan` 生成。数字滤波只挂在一个入口块上，
-  这个块在哪个 GPU，`Inlet`/`State` 及 `advance_compiled` 就要在哪个 GPU 上。
+  - `_device_line()`（`runner.py:447`）打印实际参与计算的块设备型号。
+  - 续算起点（`runner.py:285` 附近）是 NumPy 留在主机上，按块直接上传到各自设备，不经设备 0。
+- 构建阶段生成的设备数组：数字滤波 `Inlet`（`multiblock.py:827` 的 `mean_array`，
+  `digitalfilter.py:132`）和 `initial_state` / `restore` 直接落在入口块所属设备上。
 - 输出/统计：`io.py`、`statistics.py`、`slices.py`、`tecplot.py` 在主机侧按块做
   转换/汇总；`statistics.py:78` 的 `jnp.asarray(primitive)` 对设备数组保持原设备。
   实现时要逐项确认没有跨设备汇总到 GPU0。
@@ -233,39 +231,47 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
 
 | 位置 | 作用 |
 |---|---|
-| `src/openjaxTur/multiblock.py:74` / `109` | `Interface` / `Topology` |
-| `src/openjaxTur/multiblock.py:510` / `1497` | `Exchange` / `exchange()` |
-| `src/openjaxTur/multiblock.py:1580` / `2198` / `2407` | `BlockKernels` / `solve_step` / `whole_step` |
-| `src/openjaxTur/multiblock.py:1820` / `1839` | `_device_metrics` / `_device_area` |
-| `src/openjaxTur/multiblock.py:2002` | `mover`（守恒量 / Ev / θ / 同步交换） |
-| `src/openjaxTur/runner.py:439` / `522` | `_device_line` / `_start_multi` |
+| `src/openjaxTur/multiblock.py:76` / `111` | `Interface` / `Topology` |
+| `src/openjaxTur/multiblock.py:512` / `1517` | `Exchange` / `exchange()` |
+| `src/openjaxTur/multiblock.py:1600` / `2353` / `2592` | `BlockKernels` / `solve_step` / `whole_step` |
+| `src/openjaxTur/multiblock.py:1871` / `1890` | `_device_metrics` / `_device_area` |
+| `src/openjaxTur/multiblock.py:1953` | `rhs_flux_kernel`（无粘 RHS + 粘性通量融合） |
+| `src/openjaxTur/multiblock.py:2118` | `mover`（守恒量 / Ev / θ / 同步交换） |
+| `src/openjaxTur/runner.py:447` / `535` | `_device_line` / `_start_multi` |
 | `src/openjaxTur/runner.py:235` | `_pair_multi`（two-float 多块步进） |
 | `src/openjaxTur/runtime_config.py:48` | `_SCHEMA`（配置字段定义） |
-| `src/openjaxTur/digitalfilter.py:132` / `739` | `Inlet` / `advance_compiled` |
+| `src/openjaxTur/digitalfilter.py:132` / `739` / `800` | `Inlet` / `advance_compiled` / `temperature_count` |
 
 ## 9. 实现状态（feat/multigpu）
 
-按本笔记的方案在 `feat/multigpu` 分支实现，并合入 ouyangjiahong26 的 PR #6（块级多卡运行时）。
+按本笔记的方案在 `feat/multigpu` 分支实现，并合入 ouyangjiahong26 的 PR #6（块级多卡运行时），后续经交换融合、步间冗余交换消除与非零卡设备隔离进一步收口。
 
 - 配置：`parallel.gpus`（可见设备下标，缺省全部可见设备）、`parallel.assign`（缺省 `"auto"`；
-  按 zone 顺序的设备下标列表；块名→设备下标的对象）。手动下标必须在 `parallel.gpus` 里。
+  按 zone 顺序的设备下标列表；块名→设备下标的对象）、`output.kstep_check`（内区物性快检步频，
+  缺省 `1`，显示/存盘/统计采样/切片/末步必检）。手动下标必须在 `parallel.gpus` 里。
   单块网格给 `parallel.*` 报错；只用到默认设备 0（单卡，或 `parallel` 只选设备 0）时仍走原来的
-  单 jit 路径；选到的单张设备不是 0 时仍放在那张卡上，全部块同卡时交换仍用单 jit。
+  单 jit 路径；选到的单张设备不是 0 时所有数组直接落在该卡上（零设备 0 泄漏），全部块同卡时交换仍用单 jit。
 - 自动分配（`src/openjaxTur/device_assign.py`）：块负载 `(ni-1)(nj-1)(nk-1)`，接口边权取
   接口点数；按 `(均衡违约, 跨卡权重, 最大-最小负载差)` 字典序最小，均衡上限 `max/mean <= 1.2`；
   邻接顺序（度最小的块起步 BFS，邻块按权重降序）上 DP 连续切分 + 块移动/交换局部优化；块数
   不超过卡数时一块一卡。链状 4 块平板：2 卡得 `Zone1,Zone2 | Zone3,Zone4`（1 个跨卡接口），
   4 卡一块一卡。
-- 设备放置：初场 `cons0` 在 `jax.default_device(块设备)` 下分配；每块状态、two-float lo、
-  度量/面积（缓存键带设备）、DF 入口状态与均值、统计累加和（含续算读回）都在自己的设备上；
-  每块 jit 只以本块设备数组为输入；跨卡鬼胞逐接口 gather/scatter + `device_put`。
-  `advance._state_valid` 改为每块各自归约、主机合并（原实现把各块布尔量直接 `&`，多卡下会碰
-  不同设备）。湍流模型的 `mu_t_fn` / `tur_rhs` 回调和边界执行器也在 `jax.default_device(块设备)`
-  上下文里构造，`filter_width` 的 `delta`、壁面距离等提前建的 jnp 常量落在块设备上，不在设备 0。
+- 设备放置与零设备 0 泄漏：装配期提前解析块设备，各块度量计算（`compute_metrics_from_coords`）、
+  来流 `farfield`、初场 `cons0`、`_to_device` 度量/面积缓存、边界回调掩码、DF 入口均值及状态初始化/续算、
+  湍流回调与存盘 `checkpoint_fields` / `invalid_point` 全部直接落在各块所属设备上；当 `parallel.gpus`
+  不含设备 0（如 `[1]` 或 `[1, 2]`）时，设备 0 上不产生任何求解数组。`_put_state` 对已在目标设备上的
+  FP32 `jax.Array` 直接快速返回。
 - 调度：粘性打开时每块每阶段的 `rhs`（`inviscid_rhs`）和 `flux`（`viscous_fluxes`）融成一个 jit（`rhs_flux_kernel`，`BlockKernels.rhs_flux`），同一阶段状态和度量/面积只取一遍；调度次数 4 设备 210→162→150、单设备 100→92→80（每次 −12），结果与分开调用逐位一致。
+- 交换与推进优化：`mover` 多设备路径将每张源卡的跨卡切片按 `(源卡, 目标卡)` 合并成一次连续 `jax.device_put`，
+  并将目标卡上的卡内交换与跨卡 scatter 融合为单个 `apply_jit`；一次性临时场（12 平面粘性通量 `Ev` 与
+  混合格式 `θ`）启用 `donate_argnums` 原地复用接收块缓冲区。多块无回调运行自第 2 步起启用
+  `prepared_input=True`，利用上一步末尾已完成的 `prepare + swap_all` 省去首阶段幂等的跨块守恒量交换
+  （对带跨方向角鬼层读取的模型仅刷新本地周期/外推面，保持 100% 逐位一致）。`digitalfilter.temperature_count`
+  编译为 `@jax.jit`，并在校验步与各块内区快检融合成单次宿主布尔同步。
 - 启动打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=..%...`、
   `parallel=assign=auto gpus=[..] cut-interfaces=.. cut-points=..`。
 - 本地验证（4 个 CPU 设备：`JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4`，
-  4 块小块网格 2 步、two-float、WENO7+CD6）：单设备 / 2 设备（自动 2|2）/ 4 设备（一块一卡）/
-  手动词典分配，检查点 `b0..b3` 和 `_lo0..3` 全部逐位一致。真 4 卡上的每卡显存与性能待有卡
-  节点验证。
+  4 块小网格，`hybrid-up7w7w5JAM` + `les-dsm` + `CD6` + `digital_filter(temperature=1.0)` + `two-float`）：
+  `[0]`、`[1]`、`[0, 1]`、`[1, 2]`、`[0, 1, 2, 3]`、交错分配 `[1, 2, 1, 2]` 及 `kstep_check > 1`
+  检查点 `b0..b3`、`_lo0..3`、`_mean0..3`、`_mu_t0..3` 与优化前基线全部逐位一致（`max diff == 0.0`），
+  非零设备运行时 `cpu:0` 存活数组数为 0。

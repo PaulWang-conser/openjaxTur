@@ -9,7 +9,7 @@
 ## 主要特性与优势
 
 - **多块 CGNS 网格**：支持单 zone 或多 zone，zone 之间 1 对 1 接口在每个 RK 阶段同步交换鬼胞，支持块内周期轴，曲线坐标度量由网格坐标自动计算。
-- **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按轮询分到可见设备，每块的状态和核函数都留在自己的设备上。
+- **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按拓扑邻接与负载均衡自动分到可见设备，每块的状态和核函数都留在自己的设备上。
 - **格式丰富**：无粘 `UP7`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
 - **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`、`les-qkm`。
 - **湍流入口**：数字滤波入口（配合目标剖面），以及定常入口剖面、等温壁、远场与出口边界。
@@ -60,7 +60,7 @@ python case/les-dsm-df-hybrid/make_plate_df_cgns.py --out case/les-dsm-df-hybrid
 python -m openjaxTur.main --config input.json
 ```
 
-程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。每步还会检查各块内区物性（有限、rho>0、T>0）：出现 T≤0、密度非正或非有限数立即停算，把该步写成 `<前缀>-bad-istep-XXXXXXXX.npz` 后报 `runtime error (invalid state)` 退出。
+程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。每隔 `kstep_check` 步（默认 `1`，且显示/存盘/统计采样/切片/末步必检）还会检查各块内区物性（有限、rho>0、T>0）：出现 T≤0、密度非正或非有限数立即停算，把该步写成 `<前缀>-bad-istep-XXXXXXXX.npz` 后报 `runtime error (invalid state)` 退出。
 
 可在 Linux 原生环境或 WSL 的 bash 里后台启动：
 
@@ -71,7 +71,7 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 
 ### 多 GPU 运行
 
-对于多块网格且 JAX 能看到多张设备时，各块自动分到可见 GPU 上：邻近块尽量留在同一张卡，各卡负载尽量均匀。分配最小化跨卡接口权重（接口点数），并约束最大/平均负载比不超过 1.2（链状排布的块切成连续几段）。每块的状态、two-float 低位、度量/面积系数、数字滤波入口和统计累加和都留在自己的设备上；块间鬼胞用逐接口 gather/scatter jit 加 `jax.device_put` 跨卡拷贝。单块和单设备运行仍走原来的单 jit 路径。
+对于多块网格且 JAX 能看到多张设备时，各块自动分到可见 GPU 上：邻近块尽量留在同一张卡，各卡负载尽量均匀。分配最小化跨卡接口权重（接口点数），并约束最大/平均负载比不超过 1.2（链状排布的块切成连续几段）。每块的状态、two-float 低位、度量/面积系数、数字滤波入口和统计累加和都留在自己的设备上；块间鬼胞按设备合并为每张源卡一次 gather jit、每对跨卡设备一次连续 `jax.device_put` 搬运、每张目标卡一次融合卡内与跨卡写入的 apply jit。单块和单设备运行仍走原来的单 jit 路径。
 
 - 启动信息会打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=50.0%, ...` 和 `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`。
 - 启动 Python 前可用 `CUDA_VISIBLE_DEVICES` 控制设备，或在 `input.json` 的可选 `parallel` 组里指定：`parallel.gpus` 是可用可见设备下标（缺省为全部可见设备），`parallel.assign` 是 `"auto"`（缺省）、按 zone 顺序的设备下标列表（如 `[0, 0, 1, 1]`）或块名到设备下标的对象（如 `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`）；手动给的下标必须落在 `parallel.gpus` 里（给了这个键时）。单块网格给 `parallel.*` 会报错、固定在一张设备上；只用一张设备或 `parallel` 只选一张卡时仍走单 jit 交换路径。
@@ -91,13 +91,13 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `physics` | `Re`、`Ama`、`ref_t`（默认 288.15 K）、`pr`（0.7）、`prt`（0.9）、`turbulence`、`sst_tu`、`sst_nu_ratio`、`sa_nu_ratio` |
 | `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
 | `time` | `dt`（必填）、`end_time`、`restart`、`resetmean`、`restart_allow_mismatch` |
-| `output` | `dir`、`kstep_show`、`kstep_save`、`rolling_plt` |
+| `output` | `dir`、`kstep_show`、`kstep_save`、`kstep_check`、`rolling_plt` |
 | `statistics` | `istride`、`time_mean` |
 | `collection` | `N_coll`、`time_coll`、`stridecoll`、`slices` |
 | `digitalfilter` | `target`、`seed`、`temperature`、`u0`、`period`、`initial` |
 | `parallel` | 仅多块网格：`gpus`（可见设备下标，缺省全部可见设备）、`assign`（`"auto"`、按 zone 顺序的设备下标列表，或块名到下标的对象） |
 
-常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
+常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--kstep-show`、`--kstep-save`、`--kstep-check`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
 
 ## 网格与边界约定
 
@@ -192,6 +192,7 @@ src/openjaxTur/        求解器包
   runner.py            启动：网格校验、装配、续算、CFL 报告、预热
   advance.py           时间循环：推进、显示、检查点、统计、切片
   multiblock.py        拓扑、块装配、鬼胞交换、RK 阶段编排
+  device_assign.py     按拓扑邻接与负载的块到设备分配
   boundary.py          边界条件与鬼层填充
   solver.py            无粘右端项、SSP-RK3、CFL 报告
   viscous.py           粘性通量与散度

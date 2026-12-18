@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 ## Features and advantages
 
 - **Multi-block CGNS meshes**: one or several zones, 1-to-1 interfaces with synchronous ghost-cell exchange every RK stage, in-block periodic axes, and curvilinear metrics computed from the mesh coordinates.
-- **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage. On machines with several GPUs, blocks are assigned round-robin to the visible devices and each block keeps its state and kernels on its own device.
+- **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage. On machines with several GPUs, blocks are assigned across the visible devices (keeping neighbours together and balancing load) and each block keeps its state and kernels on its own device.
 - **Broad scheme set**: inviscid `UP7`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
 - **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`, `les-qkm`.
 - **Turbulent inflow**: digital-filter inflow with a target profile, plus steady inflow profiles, isothermal walls, far-field and outflow boundaries.
@@ -60,7 +60,7 @@ Run it from the command line:
 python -m openjaxTur.main --config input.json
 ```
 
-The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps. Every step it also checks the interior state (finite, rho>0, T>0): on T<=0, non-positive density or a non-finite value it stops at once, writes that step to `<prefix>-bad-istep-XXXXXXXX.npz`, and exits with `runtime error (invalid state)`.
+The solver prints a startup banner (device, scheme, precision plan, CFL numbers), a diagnostic line every `kstep_show` steps for each block, and writes checkpoints `<mesh-stem>-istep-XXXXXXXX.npz` every `kstep_save` steps. Every `kstep_check` steps (default `1`, and always on show/save/statistics/slice/final steps) it checks the interior state (finite, rho>0, T>0): on T<=0, non-positive density or a non-finite value it stops at once, writes that step to `<prefix>-bad-istep-XXXXXXXX.npz`, and exits with `runtime error (invalid state)`.
 
 On Linux (native or WSL), a GPU job can be started in the background from bash:
 
@@ -71,7 +71,7 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 
 ### Multi-GPU runs
 
-For a multi-block mesh with more than one visible device, blocks are spread over the visible GPUs automatically: neighbours stay on the same GPU as far as possible and the block loads are balanced across GPUs. The assignment minimises the interface weight crossing devices (interface points) subject to a max/mean load ratio of 1.2 (a chain of blocks is cut into contiguous groups). Each block keeps its state, two-float low part, metrics/area coefficients, digital-filter inlet and statistics sums on its own device; ghost cells are exchanged by small per-interface gather/scatter jits with `jax.device_put` transfers between devices. Single-block and single-device runs keep the original single-jit path.
+For a multi-block mesh with more than one visible device, blocks are spread over the visible GPUs automatically: neighbours stay on the same GPU as far as possible and the block loads are balanced across GPUs. The assignment minimises the interface weight crossing devices (interface points) subject to a max/mean load ratio of 1.2 (a chain of blocks is cut into contiguous groups). Each block keeps its state, two-float low part, metrics/area coefficients, digital-filter inlet and statistics sums on its own device; ghost cells are exchanged by per-device gather and fused local+scatter apply jits with coalesced `jax.device_put` transfers between device pairs. Single-block and single-device runs keep the original single-jit path.
 
 - The startup banner prints `device-map=Zone1->gpu:0, ...`, `device-load=gpu:0=50.0%, ...` and `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`.
 - Control the devices with `CUDA_VISIBLE_DEVICES` before starting Python, or with the optional `parallel` group of `input.json`: `parallel.gpus` lists the visible-device indices to use (default: all visible devices) and `parallel.assign` is `"auto"` (default), a list of device indices in zone order such as `[0, 0, 1, 1]`, or an object mapping zone names to indices such as `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`. Manual indices must be listed in `parallel.gpus` when that key is given. A single-zone mesh rejects `parallel.*` and runs on one device; a single device, or one device chosen through `parallel`, keeps the single-jit exchange path.
@@ -91,13 +91,13 @@ All keys are optional unless noted; a command-line flag overrides the JSON value
 | `physics` | `Re`, `Ama`, `ref_t` (default 288.15 K), `pr` (0.7), `prt` (0.9), `turbulence`, `sst_tu`, `sst_nu_ratio`, `sa_nu_ratio` |
 | `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `viscous`, `vis_order` (`CD6`/`CD8`), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
 | `time` | `dt` (required), `end_time`, `restart`, `resetmean`, `restart_allow_mismatch` |
-| `output` | `dir`, `kstep_show`, `kstep_save`, `rolling_plt` |
+| `output` | `dir`, `kstep_show`, `kstep_save`, `kstep_check`, `rolling_plt` |
 | `statistics` | `istride`, `time_mean` |
 | `collection` | `N_coll`, `time_coll`, `stridecoll`, `slices` |
 | `digitalfilter` | `target`, `seed`, `temperature`, `u0`, `period`, `initial` |
 | `parallel` | multi-block meshes only: `gpus` (visible-device indices, default all visible), `assign` (`"auto"`, a list of device indices in zone order, or a `{zone: index}` object) |
 
-Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
+Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--kstep-show`, `--kstep-save`, `--kstep-check`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
 
 ## Mesh and boundary conventions
 
@@ -192,6 +192,7 @@ src/openjaxTur/        solver package
   runner.py            startup: mesh validation, assembly, restart, CFL report, warm-up
   advance.py           time loop: stepping, display, checkpoints, statistics, slices
   multiblock.py        topology, block assembly, ghost exchange, RK stage orchestration
+  device_assign.py     topology-aware block-to-device assignment
   boundary.py          boundary conditions and ghost-layer filling
   solver.py            inviscid RHS, SSP-RK3, CFL report
   viscous.py           viscous fluxes and divergence

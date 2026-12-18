@@ -232,7 +232,7 @@ def _pair_single(stepper, name, digital=False):
     return step_once
 
 
-def _pair_multi(kernels):
+def _pair_multi(kernels, *, prepared_input=False):
     """多块逐段调度那一边的 two-float 版 ``step_once``（:func:`multiblock.solve_step` 的 lean 路径）。
 
     开了数字滤波（``kernels.digital`` 不是 ``None``）时多拿一个入口状态、多交回一份新的入口
@@ -240,21 +240,28 @@ def _pair_multi(kernels):
     """
     if kernels.digital is not None:
         def step_once(q, c, dt, inlet):
-            trace = multiblock.solve_step(kernels, q, dt, lean=True, lo=c, inlet=inlet)
+            trace = multiblock.solve_step(
+                kernels, q, dt, lean=True, lo=c, inlet=inlet,
+                prepared_input=prepared_input)
             return trace.final, trace.lo, trace.inlet, trace.cold
         return step_once
 
     def step_once(q, c, dt):
-        trace = multiblock.solve_step(kernels, q, dt, lean=True, lo=c)
+        trace = multiblock.solve_step(
+            kernels, q, dt, lean=True, lo=c, prepared_input=prepared_input)
         return trace.final, trace.lo
     return step_once
 
 
 def check_output_intervals(args):
-    """显示、存盘的间隔必须是正数。内置网格的命令行在选网格以后、建算例以前查（``main.run``），
+    """显示、存盘、快检的间隔必须是正数。内置网格的命令行在选网格以后、建算例以前查（``main.run``），
     库接口在启动时查；CGNS 网格在入口就查（:func:`multiblock.enter`）。"""
-    for name in ("kstep_show", "kstep_save"):
-        if getattr(args, name, 0) <= 0:
+    for name in ("kstep_show", "kstep_save", "kstep_check"):
+        default = 1 if name == "kstep_check" else 0
+        value = getattr(args, name, default)
+        if name == "kstep_check" and value is None:
+            value = 1
+        if value <= 0:
             raise runtime_config.ConfigError(runtime_config.blame(
                 getattr(args, "config_sources", None), name,
                 f"output interval {name} must be a positive number, got {getattr(args, name)}"))
@@ -329,31 +336,31 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
                 f"spacing per half step (at ghost layer {layer}, row {j}, column {k}, where "
                 f"the spacing is {gap[layer, j, k]:.6g}); the history moves at most one layer "
                 "per step, reduce time.dt or digitalfilter.u0", case=args.case))
-        if getattr(args, "restart", None):
-            try:
-                arrays, info = io.load_df(args.restart)
-            except io.CheckpointError as exc:
-                raise SetupError(f"cannot restart from the checkpoint: {exc}") from exc
-            if arrays is not None:
-                inlet = digitalfilter.restore(arrays, info, digital)
-                if info.get("seed") != args.digitalfilter_seed:
-                    # 随机流由检查点里的 key 接着走，这次的 seed 只管新起步
-                    print("note: the inlet continues the random stream saved in the restart "
-                          "checkpoint; digitalfilter.seed only applies when the inlet starts "
-                          "anew")
-            else:
-                inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
-                print("note: the restart checkpoint holds no digital-filter inlet state; "
-                      "the inlet starts anew from the seed")
-        else:
-            inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
-        started = replace(started, inlet=inlet)
         digital_block = next((block for block in started.blocks
                               if block.execution.digital is not None), None)
+        with _block_device(digital_block):
+            if getattr(args, "restart", None):
+                try:
+                    arrays, info = io.load_df(args.restart)
+                except io.CheckpointError as exc:
+                    raise SetupError(f"cannot restart from the checkpoint: {exc}") from exc
+                if arrays is not None:
+                    inlet = digitalfilter.restore(arrays, info, digital)
+                    if info.get("seed") != args.digitalfilter_seed:
+                        # 随机流由检查点里的 key 接着走，这次的 seed 只管新起步
+                        print("note: the inlet continues the random stream saved in the restart "
+                              "checkpoint; digitalfilter.seed only applies when the inlet starts "
+                              "anew")
+                else:
+                    inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
+                    print("note: the restart checkpoint holds no digital-filter inlet state; "
+                          "the inlet starts anew from the seed")
+            else:
+                inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
         if digital_block is not None and digital_block.device is not None:
             inlet = jax.tree_util.tree_map(
                 lambda value: jax.device_put(value, digital_block.device), inlet)
-            started = replace(started, inlet=inlet)
+        started = replace(started, inlet=inlet)
         if digital.stream is not None:
             # 初场扰动：stream 只在从头算而且 initial > 0 的这条路径上
             # 不是 None，续算和 initial=0（缺省）都不到这里；"profile" 模式根本没有 digital。
@@ -396,7 +403,8 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
         # "too many values to unpack (expected 5)"。
         state = cons[block.name][block.grid.inner()]
         bad = invalid_point(state[:5], conservative=True,
-                            gamma=started.params.gamma)
+                            gamma=started.params.gamma,
+                            device=getattr(block, "device", None))
         if bad is not None:
             raise SetupError(
                 f"initialization failed: the state of block {block.name} is invalid {bad}; "
@@ -436,9 +444,11 @@ def _report_cfl(cons, blocks, params, dt):
     print(cfl_report(parts[0] if len(blocks) == 1 else largest_cfl(parts)))
 
 
-def _device_line() -> str:
+def _device_line(blocks=()) -> str:
     """启动信息的第一行：计算设备的型号。"""
-    return f"device={jax.devices()[0].device_kind}"
+    used = [block.device for block in blocks if getattr(block, "device", None) is not None]
+    device = used[0] if used else jax.local_devices()[0]
+    return f"device={device.device_kind}"
 
 
 def _scheme_text(args) -> str:
@@ -461,10 +471,13 @@ def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=No
     step_once（整步的 jit 不捐它，推进返回新的一份，原来那份不动），返回的新状态丢掉：预热
     不能推进真实的状态。``comp`` 是「FP32 状态 + 补偿阶段更新」的补偿项，同样各拷一份。"""
     def copy(value, block):
-        array = jnp.array(value)
-        if block is not None and block.device is not None:
-            array = jax.device_put(array, block.device)
-        return array
+        device = None if block is None else getattr(block, "device", None)
+        if device is not None:
+            if isinstance(value, np.ndarray):
+                return jax.device_put(np.array(value, copy=True), device)
+            with jax.default_device(device):
+                return jax.device_put(jnp.array(value, copy=True), device)
+        return jnp.array(value, copy=True)
 
     try:
         if blocks is None:
@@ -580,12 +593,13 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
                                      None if one_block else multiblock._sidecar(args.mesh))
     # 启动信息一项或一组一行，第一行是计算设备的型号
     lines = [
-        _device_line(),
+        _device_line(built.blocks),
         f"case={args.case} blocks={len(built.blocks)}",
         f"{_scheme_text(args)} viscous={vis_order is not None} precision={config.precision_name()}",
         f"flux_scale={tuple(setup.flux_scale)}"]
     info = getattr(built, "parallel_info", None) or {}
     if any(block.device is not None for block in built.blocks):
+        visible = jax.local_devices()
         lines.append("device-map=" + ", ".join(
             f"{block.name}->{block.device.platform}:{block.device.id}"
             for block in built.blocks))
@@ -593,7 +607,7 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         total = sum(totals.values())
         if total:
             lines.append("device-load=" + ", ".join(
-                f"gpu:{index}={100.0 * load / total:.1f}%"
+                f"{visible[index].platform}:{visible[index].id}={100.0 * load / total:.1f}%"
                 for index, load in sorted(totals.items())))
         lines.append(
             f"parallel=assign={info.get('mode')} gpus={list(info.get('usable', []))} "
@@ -614,6 +628,7 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
     if vis_order is not None and args.ref_t is None:
         print(REF_T_WARNING)
 
+    prepared_step_once = None
     if one_block:
         [block] = built.blocks
         stepper = multiblock.whole_step(kernels)
@@ -633,16 +648,27 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         cons0 = {block.name: block.cons0 for block in built.blocks}
         if config.mode() == config.MODE_TWO_FLOAT:
             step_once = _pair_multi(kernels)
+            if not kernels.has_callback:
+                prepared_step_once = _pair_multi(kernels, prepared_input=True)
         elif kernels.digital is not None:
             def step_once(q, dt, inlet):
                 trace = multiblock.solve_step(kernels, q, dt, lean=True, inlet=inlet)
                 return trace.final, trace.inlet, trace.cold
+            if not kernels.has_callback:
+                def prepared_step_once(q, dt, inlet):
+                    trace = multiblock.solve_step(
+                        kernels, q, dt, lean=True, inlet=inlet, prepared_input=True)
+                    return trace.final, trace.inlet, trace.cold
         else:
             step_once = lambda q, dt: multiblock.solve_step(kernels, q, dt, lean=True).final  # noqa: E731
+            if not kernels.has_callback:
+                prepared_step_once = lambda q, dt: multiblock.solve_step(  # noqa: E731
+                    kernels, q, dt, lean=True, prepared_input=True).final
     return StartedRun(
         args=args, blocks=built.blocks, params=params,
         cons=cons0, t=0.0, step=0, total_steps=0,
         prefix=prefix, step_once=step_once,
+        prepared_step_once=prepared_step_once,
         diagnose_template="{name}: ",
         checkpoint_mesh={"format": "cgns", "file": args.mesh},
         checkpoint_listing=listing, checkpoint_ni=None,

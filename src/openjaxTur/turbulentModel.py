@@ -17,6 +17,8 @@
 只支持法向沿 j 的壁面；i/k 向壁面遇到就报错，不静默算错。
 """
 
+from contextlib import nullcontext
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -332,7 +334,7 @@ class ZeroEquationBL:
         shape = cons.shape[1:]
         if self.axis is None:
             # 块里没有壁面：mu_t 恒为 0
-            return jnp.zeros(shape, dtype=cons.dtype)
+            return jnp.zeros_like(cons[0])
 
         # 1. 原始量与物性
         d = cons[0]
@@ -363,7 +365,7 @@ class ZeroEquationBL:
         返回同形状的 ``mu_t``。
         """
         if self.axis is None:
-            return jnp.zeros(jnp.shape(d), dtype=d.dtype)
+            return jnp.zeros_like(d)
 
         shape = jnp.shape(d)
         n = shape[self.line_axis] - 2 * LAP
@@ -398,7 +400,7 @@ class ZeroEquationBL:
             acc = mt if acc is None else jnp.minimum(acc, mt)
 
         # 铺回全场：内区用 acc，鬼层保持 0（由 fill_mu_t_ghosts 按面填）
-        full = jnp.zeros(shape, dtype=d.dtype)
+        full = jnp.zeros_like(d)
         inner = [slice(None)] * 3
         inner[self.line_axis] = slice(LAP, LAP + n)
         return full.at[tuple(inner)].set(acc)
@@ -553,7 +555,7 @@ def mu_t_field(model, cons, grid, params, mu_t_fn=None, faces=None, dxs=None,
         raise ValueError(f"unknown turbulence model: {model!r}; options: {MODEL_NAMES}")
     shape = tuple(jnp.shape(cons)[1:])
     if MODEL_TABLE[model][1] == "none":
-        return jnp.zeros(shape, dtype=cons.dtype)
+        return jnp.zeros_like(cons[0])
     dxs = dxs if dxs is not None else (1.0, 1.0, 1.0)
     d, u, v, w, mu, derivs = velocity_derivs(
         cons, grid, params, dxs, metrics=metrics, dif_bound=dif_bound,
@@ -621,11 +623,13 @@ def checkpoint_fields(index, model, cons, block, params, mu_t_fn=None, order=6):
         out[f"_tur{index}"] = np.asarray(cons[(slice(5, 5 + len(names)),) + inner[1:]])
     # mu_t 对所有非层流模型都存：BL 和代数 LES 没有运输量，但涡黏不为零，
     # 正是要看的东西（原来 `if not names: return {}` 把它们一起跳过了）。
-    full = mu_t_field(model, cons, block.grid, params, mu_t_fn=mu_t_fn,
-                      faces=block.faces, dxs=block.dxs, metrics=block.metrics,
-                      dif_bound=block.execution.band, order=order,
-                      dif_axis_map=block.dif_axis_map,
-                      coords=getattr(block, "coords", None))
+    device = getattr(block, "device", None)
+    with nullcontext() if device is None else jax.default_device(device):
+        full = mu_t_field(model, cons, block.grid, params, mu_t_fn=mu_t_fn,
+                          faces=block.faces, dxs=block.dxs, metrics=block.metrics,
+                          dif_bound=block.execution.band, order=order,
+                          dif_axis_map=block.dif_axis_map,
+                          coords=getattr(block, "coords", None))
     out[f"_mu_t{index}"] = np.asarray(full[inner[1:]])
     return out
 
@@ -744,8 +748,7 @@ def _van_driest_damping_sq(rho, mu, derivs, dw, walls, grid, a_plus=LES_A_PLUS):
     sqrt(mu_w*|du_t/dn|_w/rho_w)（壁面法向 j，切向 u、w）。dw 是 wall_distance 的
     全场距离；没有壁面时返回全 1。壁面层 dw=0 -> y+=0 -> f_D=0，mu_sgs 在壁面严格为 0。
     """
-    shape = rho.shape
-    out = jnp.ones(shape, dtype=jnp.result_type(rho, mu, dw))
+    out = jnp.ones_like(rho, dtype=jnp.result_type(rho, mu, dw))
     if grid is None or not walls:
         return out
     rho_s = jnp.where(rho > 0.0, rho, 1.0)

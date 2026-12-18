@@ -32,7 +32,7 @@ import numpy as np
 
 #: Dekker 分裂常数：FP32 尾数 24 位，取 2^ceil(24/2)+1 = 2^12+1。
 #: 只在没有 fma 的平台上用（见 two_prod）。
-SPLITTER = jnp.float32(4097.0)
+SPLITTER = np.float32(4097.0)
 
 #: 当前 JAX 是否提供融合乘加原语。部分 JAX 版本没有 jax.lax.fma，
 #: 此时 two_prod 走 Dekker 分裂，交叉项用无误差乘法累加，保持 two-float 精度。
@@ -174,12 +174,12 @@ def _const_pair(numerator, denominator):
     """编译期算出一个有理系数的 pair：hi = fl32(q)、lo = fl32(q - hi)。
 
     用 Python 的 float64 算 q 再拆，这样 lo 拿得到真实的低位；
-    若先转 FP32 再拆，lo 必然是 0。
+    若先转 FP32 再拆，lo 必然是 0。用主机 np.float32 保存，避免导入时在默认设备 0 上分配缓冲。
     """
     q = float(numerator) / float(denominator)
     hi = np.float32(q)
     lo = np.float32(q - float(hi))
-    return (jnp.float32(hi), jnp.float32(lo))
+    return (hi, lo)
 
 
 #: SSPRK(3,3) 的 Shu-Osher 系数，以编译期 pair 保存。
