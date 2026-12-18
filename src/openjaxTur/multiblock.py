@@ -2002,9 +2002,13 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
     def mover(plan):
         """把一组 (接收块号, 供体块号, 槽下标, 源下标) 编成一个函数：每条写入从供体的
         快照读、往接收块写，返回新的各块状态。单设备时整轮编成一个 jit：接口多、块小时，
-        逐条在 jit 外做会被宿主开销压倒。多设备时各块数组在自己的卡上，跨卡的切片先搬到
-        接收块设备再写入（不放进一个 jit，因为 JAX 不会把一次 jit 拆到多个设备上执行）。
-        没有写入时是原样返回（互不相连的块没有交换表）。"""
+        逐条在 jit 外做会被宿主开销压倒。
+
+        多设备时按设备合并（每轮交换的 jit 调用从「每条表 2 个」降到约「同卡 1 个 +
+        源卡数 + 目标卡数」）：同设备的接口并成该卡上一个 jit，入参是该卡的块状态；
+        跨设备的每张源卡用一个 gather jit 一次取齐全部出口，逐出口 device_put 到目标卡，
+        每张目标卡用一个 scatter jit 一次写完该卡的全部入口。读的都仍是交换前的快照。
+        没有写入时原样返回（互不相连的块没有交换表）。"""
         if not multi_device:
             plan = [(recv, give, jnp.asarray(slots), jnp.asarray(sources))
                     for recv, give, slots, sources in plan]
@@ -2016,24 +2020,111 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
                         states[give][(slice(None),) + tuple(sources)])
                 return tuple(out)
             return jax.jit(move)
-        items = []
+        if any(device is None for device in devices):
+            raise SetupError("a multi-device block set has blocks without a device")
+        device_list = []
+        device_slot = {}
+        for device in devices:
+            key = (device.platform, device.id)
+            if key not in device_slot:
+                device_slot[key] = len(device_list)
+                device_list.append(device)
+        blocks_on = [[] for _ in device_list]
+        for number, device in enumerate(devices):
+            blocks_on[device_slot[(device.platform, device.id)]].append(number)
+
+        def rows_on(rows, device):
+            return tuple(jax.device_put(np.asarray(row), device) for row in rows)
+
+        local_plan = [[] for _ in device_list]
+        cross = []                      # (收块号, 供块号, 目标卡, 源卡, 槽行, 源行)
         for recv, give, slots, sources in plan:
             dst, src = devices[recv], devices[give]
-            # 下标数组放到各自设备上；宿主端逐次高级索引每次要 1-2 ms，编进 jit 后约 0.1 ms
-            slot_rows = tuple(jax.device_put(np.asarray(row), dst) for row in slots)
-            source_rows = tuple(jax.device_put(np.asarray(row), src) for row in sources)
-            gather = jax.jit(lambda state, rows=source_rows: state[(slice(None),) + rows])
-            scatter = jax.jit(lambda state, value, rows=slot_rows:
-                              state.at[(slice(None),) + rows].set(value))
-            items.append((recv, give, dst, src, gather, scatter))
+            rdev = device_slot[(dst.platform, dst.id)]
+            gdev = device_slot[(src.platform, src.id)]
+            slot_rows = rows_on(slots, dst)
+            source_rows = rows_on(sources, src)
+            if rdev == gdev:
+                local_plan[rdev].append((recv, give, slot_rows, source_rows))
+            else:
+                cross.append((recv, give, rdev, gdev, slot_rows, source_rows))
+
+        local_jits = []
+        for dev_id, entries in enumerate(local_plan):
+            if not entries:
+                local_jits.append(None)
+                continue
+            members = blocks_on[dev_id]
+            pos = {block: place for place, block in enumerate(members)}
+            table = tuple((pos[recv], pos[give], slot_rows, source_rows)
+                          for recv, give, slot_rows, source_rows in entries)
+
+            def local_fn(*states, _table=table):
+                out = list(states)
+                for recv, give, slot_rows, source_rows in _table:
+                    out[recv] = out[recv].at[(slice(None),) + slot_rows].set(
+                        states[give][(slice(None),) + source_rows])
+                return tuple(out)
+            local_jits.append(jax.jit(local_fn))
+
+        gather_jits = []
+        for dev_id in range(len(device_list)):
+            numbers = [number for number, item in enumerate(cross) if item[3] == dev_id]
+            if not numbers:
+                gather_jits.append(None)
+                continue
+            members = blocks_on[dev_id]
+            pos = {block: place for place, block in enumerate(members)}
+            table = tuple((pos[cross[number][1]], cross[number][5]) for number in numbers)
+
+            def gather_fn(*states, _table=table):
+                return tuple(states[place][(slice(None),) + source_rows]
+                             for place, source_rows in _table)
+            gather_jits.append((jax.jit(gather_fn), numbers))
+
+        scatter_jits = []
+        for dev_id in range(len(device_list)):
+            numbers = [number for number, item in enumerate(cross) if item[2] == dev_id]
+            if not numbers:
+                scatter_jits.append(None)
+                continue
+            members = blocks_on[dev_id]
+            pos = {block: place for place, block in enumerate(members)}
+            table = tuple((pos[cross[number][0]], cross[number][4]) for number in numbers)
+
+            def scatter_fn(*args, _count=len(members), _table=table):
+                states, values = args[:_count], args[_count:]
+                out = list(states)
+                for value, (recv, slot_rows) in zip(values, _table):
+                    out[recv] = out[recv].at[(slice(None),) + slot_rows].set(value)
+                return tuple(out)
+            scatter_jits.append((jax.jit(scatter_fn), numbers))
 
         def move(*states):                         # 读的都是交换前的快照
             out = list(states)
-            for recv, give, dst, src, gather, scatter in items:
-                value = gather(states[give])
-                if dst is not None and (src is None or dst != src):
-                    value = jax.device_put(value, dst)
-                out[recv] = scatter(out[recv], value)
+            for dev_id, jit in enumerate(local_jits):
+                if jit is None:
+                    continue
+                updated = jit(*[states[block] for block in blocks_on[dev_id]])
+                for block, value in zip(blocks_on[dev_id], updated):
+                    out[block] = value
+            values = [None] * len(cross)
+            for dev_id, item in enumerate(gather_jits):
+                if item is None:
+                    continue
+                jit, numbers = item
+                parts = jit(*[states[block] for block in blocks_on[dev_id]])
+                for number, part in zip(numbers, parts):
+                    values[number] = jax.device_put(part, devices[cross[number][0]])
+            for dev_id, item in enumerate(scatter_jits):
+                if item is None:
+                    continue
+                jit, numbers = item
+                args = ([out[block] for block in blocks_on[dev_id]]
+                        + [values[number] for number in numbers])
+                updated = jit(*args)
+                for block, value in zip(blocks_on[dev_id], updated):
+                    out[block] = value
             return tuple(out)
         return move
 
@@ -2048,21 +2139,23 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
         # 传感器：每个 RK 阶段在状态 halo 到位以后，各块先在内区节点上算 θ（星形模板只读到
         # 面鬼层），六侧各补一层，再沿接口把邻块内区节点的 θ 换到鬼层——同一个物理面在两块里
         # 选同一档。
-        inner_of = [jax.jit(lambda q, gamma=gamma, extend=frozenset(
-            face.side for face in block.faces if face.kind not in (PERIODIC, INFLOW)):
-            hybrid_theta_inner(q, gamma, extend))
-            for block in built.blocks]
-        pad_of = [jax.jit(lambda t, periodic=frozenset(face.side for face in block.faces
-                                                       if face.kind == PERIODIC):
-                          _pad_theta(t, periodic))
-                  for block in built.blocks]
+        # θ 的内区计算 + 六侧补一层 + 补成单层鬼节点合成一个 jit（原来是 inner/pad 两个）
+        theta_of = []
+        for block in built.blocks:
+            extend = frozenset(face.side for face in block.faces
+                               if face.kind not in (PERIODIC, INFLOW))
+            periodic = frozenset(face.side for face in block.faces
+                                 if face.kind == PERIODIC)
+            theta_of.append(jax.jit(lambda q, gamma=gamma, extend=extend, periodic=periodic:
+                                    _pad_theta(hybrid_theta_inner(q, gamma, extend),
+                                               periodic)[None]))
         # 交换表的下标按 LAP 个鬼胞写；θ 场每轴只有一层鬼节点，整体挪 1 − LAP
         shift = 1 - LAP
         swap_theta = mover([(where[t.interface.zone], where[t.interface.donor_zone],
                              t.slots + shift, t.sources + shift) for t in built.theta_tables])
 
         def theta_fn(states):
-            padded = [pad(inner(q))[None] for inner, pad, q in zip(inner_of, pad_of, states)]
+            padded = [theta(q) for theta, q in zip(theta_of, states)]
             return [field[0] for field in swap_theta(*padded)]
 
     return SimpleNamespace(prepare=prepare, rhs=rhs, q1=q1, q2=q2, q3=q3,
