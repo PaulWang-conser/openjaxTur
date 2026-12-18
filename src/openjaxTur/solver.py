@@ -264,9 +264,11 @@ def hybrid_theta_inner(cons, gamma, extend=()):
 
     压力的精度和通量链一致：通量链走 FP32 时 θ 也是 FP32（和 ``_rhs_along_axis`` 里
     同一份状态、同一条运算）。``extend`` 是鬼层压力要按边界点延拓的面（物理面里除入口
-    面以外的那些）。
+    面以外的那些）。``cons`` 可以带输运行（SA 6 行、SST 7 行）：压力只由前 5 个 Euler
+    分量决定，``split_thermo`` 按 5 行解包，这里先取前 5 行（零拷贝切片，5 行状态与
+    原来逐位相同）。
     """
-    cons = cons.astype(jnp.float32)
+    cons = cons[:5].astype(jnp.float32)
     return jameson_theta(extend_face_pressure(split_thermo(cons, gamma)[6], extend))
 
 
