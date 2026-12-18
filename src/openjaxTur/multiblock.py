@@ -44,7 +44,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import boundary, config, digitalfilter, inflow, mesh, runtime_config
+from . import boundary, config, device_assign, digitalfilter, inflow, mesh, runtime_config
 from .axes import AXIS_NAMES, SIDES, side_axis
 from .boundary import LAP, NVARS, PERIODIC, WALL, MeshInfo
 from .cases import (check_inlet_profile, external_flow_faces, free_stream,
@@ -560,6 +560,8 @@ class Block:
     dif_axis_map: tuple = (0, 1, 2)
     sources: tuple = ()
     viscous_dtype: Any = None
+    # 多块且有多张卡时本块绑定的 JAX 设备；单设备路径是 None（保持原来的默认设备行为）
+    device: Any = None
 
 
 @dataclass(frozen=True)
@@ -582,6 +584,8 @@ class BlockSet:
     # 各块设备上的度量和面积系数（:func:`_device_metrics`、:func:`_device_area`），按块名
     # 缓存，第一次编译时才建；无粘、黏性通量、散度的内层 jit 共用同一份
     device: dict = field(default_factory=dict, compare=False, repr=False)
+    # 多 GPU 分配的摘要（:func:`device_assign.assign_blocks` 的 info）；单设备是 {"mode": "single"}
+    parallel_info: dict = field(default_factory=dict, compare=False, repr=False)
 
     def __getitem__(self, name: str) -> Block:
         for block in self.blocks:
@@ -1119,6 +1123,34 @@ def _inlet_rows(args, topology, inlets, params, windows) -> dict[str, np.ndarray
     return rows
 
 
+def _block_devices(topology, args):
+    """每块的设备（``Block.device``）和分配摘要，见 :mod:`device_assign`。
+
+    单块网格不启用多设备（显式给 ``parallel.gpus`` / ``parallel.assign`` 报错）。多块时按
+    ``parallel.gpus`` / ``parallel.assign`` 分配（缺省自动用全部可见设备）。只用到默认设备 0
+    时返回 ``(None, info)``，走原来的单设备路径（``Block.device`` 是 None）；否则返回每块的
+    设备对象列表。
+    """
+    zones = topology.zones
+    gpus = getattr(args, "parallel_gpus", None)
+    assign = getattr(args, "parallel_assign", None)
+    if len(zones) == 1:
+        if gpus is not None or assign not in (None, "auto"):
+            raise SetupError(
+                "parallel.gpus / parallel.assign only apply to a mesh with more than one "
+                "block; a single-zone mesh always runs on one device")
+        return None, {"mode": "single"}
+    visible = list(jax.local_devices())
+    interfaces = [(it.zone, it.donor_zone, it.points, it.kind) for it in topology.interfaces]
+    chosen, info = device_assign.assign_blocks(
+        [zone.name for zone in zones], [zone.vertex_size for zone in zones],
+        interfaces, len(visible), gpus=gpus, assign=assign)
+    unique = sorted(set(chosen))
+    if len(unique) == 1 and unique[0] == 0:
+        return None, info
+    return [visible[index] for index in chosen], info
+
+
 def build_blocks(topology, args, whole=None) -> BlockSet:
     """把校验过的拓扑变成可计算的块。
 
@@ -1203,7 +1235,9 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
                 metrics[table.interface.donor_zone][key][tuple(table.sources)])
 
     blocks = []
+    block_devices, parallel_info = _block_devices(topology, args)
     for number, zone in enumerate(topology.zones):
+        block_device = None if block_devices is None else block_devices[number]
         grid = Grid(*zone.vertex_size, nvars=_zone_nvars(zone),
                 turbulence=_zone_model(zone))
         faces = []
@@ -1219,15 +1253,33 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
             tuple(faces), args.boundary_wall_temperature,
             bool(getattr(args, "boundary_farfield_band", False)))
         inlet = rows.get(zone.name)
-        execution = boundary.build_block_execution(
-            grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
-            farfield=stream, phys=params,
-            digital=digital if zone.name == digital_zone else None)
+        if block_device is None:
+            execution = boundary.build_block_execution(
+                grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
+                farfield=stream, phys=params,
+                digital=digital if zone.name == digital_zone else None)
+        else:
+            # 执行器里提前建的 jnp 常量（远场等）也落在本块的设备上
+            with jax.default_device(block_device):
+                execution = boundary.build_block_execution(
+                    grid, faces, inflow=None if inlet is None else inlet.reshape(5, 1, grid.nj),
+                    farfield=stream, phys=params,
+                    digital=digital if zone.name == digital_zone else None)
+        if block_device is not None and execution.digital is not None:
+            # 数字滤波入口的均值剖面跟着入口块走，避免闭包常量留在 0 号卡上
+            execution = replace(execution, digital=replace(
+                execution.digital, mean=jax.device_put(execution.digital.mean, block_device)))
         # 初场：5 个 Euler 分量取来流；带输运方程的模型再补第 6/7 行（SA 的
         # ρν̃、SST 的 ρk/ρω）。不补的话那几行是 0，SST 的 mu_t = ρk/ω 恒为 0、
         # 输运方程从零起步，与内置网格（cases._pad_transport）的口径不一致。
-        initial = _pad_block_transport(grid, stream, params,
-                                        coords.get(zone.name))
+        if block_device is None:
+            initial = _pad_block_transport(grid, stream, params,
+                                           coords.get(zone.name))
+        else:
+            # 初场直接落在本块的设备上，不在默认设备上再留一份
+            with jax.default_device(block_device):
+                initial = _pad_block_transport(grid, stream, params,
+                                               coords.get(zone.name))
         blocks.append(Block(
             name=zone.name, grid=grid, dxs=(1.0, 1.0, 1.0), axes=(0, 1, 2),
             coords=MappingProxyType(coords[zone.name]),
@@ -1235,9 +1287,11 @@ def build_blocks(topology, args, whole=None) -> BlockSet:
             execution=execution, cons0=initial,
             window=windows[number] if windows else None, prepare=bool(faces),
             # 只有一块时按守恒量的精度累加黏性散度（单块一直是这样）；多块按 Ev 的精度
-            viscous_dtype=initial.dtype if len(topology.zones) == 1 else None))
+            viscous_dtype=initial.dtype if len(topology.zones) == 1 else None,
+            device=block_device))
     return BlockSet(blocks=tuple(blocks), tables=tables, gamma=params.gamma,
-                    theta_tables=_interface_tables(topology, np.array([1]), "theta table"))
+                    theta_tables=_interface_tables(topology, np.array([1]), "theta table"),
+                    parallel_info=parallel_info)
 
 
 def _face_kinds(topology, name) -> dict:
@@ -1440,18 +1494,25 @@ def attach_script_boundaries(built: BlockSet, topology, args) -> BlockSet:
     return _attach(built, topology, callbacks)
 
 
-def exchange(tables, states) -> dict:
+def exchange(tables, states, devices=None) -> dict:
     """从交换前的快照同步交换各块的守恒量鬼胞，返回新的各块状态。
 
     ``states`` 是 {块名: 准备好的状态}，每个表从供体的内区读、往接收块的鬼胞写，
     读的都是交换前的 ``states``。``tables`` 的先后顺序不影响结果：表只写鬼胞、
     只读内区，不同的表写的槽互不重叠。调用方可以把它连同一个 jit 编译。
+    给了 ``devices``（{块名: 设备}）时，跨设备的供体切片先搬到接收块设备再写入；
+    单设备路径不传它，行为与以前完全一样。
     """
     out = dict(states)
     for table in tables:
         it = table.interface
-        out[it.zone] = out[it.zone].at[(slice(None),) + tuple(table.slots)].set(
-            states[it.donor_zone][(slice(None),) + tuple(table.sources)])
+        value = states[it.donor_zone][(slice(None),) + tuple(table.sources)]
+        if devices is not None:
+            dst = devices.get(it.zone)
+            src = devices.get(it.donor_zone)
+            if dst is not None and (src is None or dst != src):
+                value = jax.device_put(value, dst)
+        out[it.zone] = out[it.zone].at[(slice(None),) + tuple(table.slots)].set(value)
     return out
 
 
@@ -1584,6 +1645,8 @@ class BlockKernels:
         self.blocks = built.blocks
         self.names = [block.name for block in built.blocks]
         self.tables = built.tables
+        self.devices = tuple(getattr(block, "device", None) for block in built.blocks)
+        self.multi_device = any(device is not None for device in self.devices)
         self.vis_order = vis_order
         # 湍流涡黏回调（turbulentModel.bl_callback）与湍流 Prandtl 数；None 是纯层流。
         # ``mu_t_fn`` 可以是**单个**回调（几何只和网格有关、可跨块共用：SA/QKM/LES 的回调
@@ -1733,6 +1796,27 @@ def _zone_nvars(zone):
     return turbulentModel.n_vars(model)
 
 
+def _device_key(device) -> tuple | None:
+    """设备缓存键；None 表示单设备路径。"""
+    return None if device is None else (device.platform, device.id)
+
+
+def _to_device(value, dtype, device):
+    """把主机或默认设备上的数组按 dtype 放到块自己的设备上。"""
+    array = jnp.asarray(value, dtype=dtype)
+    return array if device is None else jax.device_put(array, device)
+
+
+def _put_state(value, device):
+    """把一块的守恒量放到块设备上并确保 FP32；device=None 时沿用默认设备路径。"""
+    if device is None:
+        return jnp.asarray(value, dtype=jnp.float32)
+    if isinstance(value, np.ndarray):
+        return jax.device_put(np.ascontiguousarray(value, dtype=np.float32), device)
+    array = jnp.asarray(value, dtype=jnp.float32)
+    return jax.device_put(array, device)
+
+
 def _device_metrics(built: BlockSet, block: Block) -> dict:
     """一块的设备上的度量：10 个 METRIC_KEYS 数组，第一次用时建，此后共用同一份。
 
@@ -1742,12 +1826,13 @@ def _device_metrics(built: BlockSet, block: Block) -> dict:
     对闭包常量不做跨函数的去重，设备数组也一样，整步的 jit 会一份一份地抬），多块在宿主
     端逐段调时按引用传，不上传。
     """
-    key = (block.name, config.precision_name(), config.geometry_fp64())
+    device = getattr(block, "device", None)
+    key = (block.name, config.precision_name(), config.geometry_fp64(), _device_key(device))
     cached = built.device.get(key)
     if cached is None:
         dtype = jnp.float64 if config.geometry_fp64() else jnp.float32
         cached = built.device[key] = {
-            "m": {name: jnp.asarray(block.metrics[name], dtype=dtype) for name in METRIC_KEYS}}
+            "m": {name: _to_device(block.metrics[name], dtype, device) for name in METRIC_KEYS}}
     return cached["m"]
 
 
@@ -1757,7 +1842,8 @@ def _device_area(built: BlockSet, block: Block) -> tuple:
     和度量一起当内层 jit 的参数传。不在显卡上现乘。组的顺序同 ``viscous`` 里的 ``ak`` 表：k/i/s 三个计算方向，每组是 x、y、z
     三个分量，顺序和 :func:`viscous.viscous_fluxes` 的 ``area`` 参数一致。第一次用时建。
     """
-    key = (block.name, config.precision_name(), config.geometry_fp64())
+    device = getattr(block, "device", None)
+    key = (block.name, config.precision_name(), config.geometry_fp64(), _device_key(device))
     cached = built.device.get(key)
     if cached is None:
         _device_metrics(built, block)
@@ -1766,7 +1852,8 @@ def _device_area(built: BlockSet, block: Block) -> tuple:
         aj = block.metrics["Ajac"]
         cofactors = (("Akx", "Aky", "Akz"), ("Aix", "Aiy", "Aiz"), ("Asx", "Asy", "Asz"))
         dtype = jnp.float64 if config.geometry_fp64() else jnp.float32
-        cached["a"] = tuple(tuple(jnp.asarray(aj * block.metrics[name], dtype=dtype) for name in keys)
+        cached["a"] = tuple(tuple(_to_device(aj * block.metrics[name], dtype, device)
+                                   for name in keys)
                              for keys in cofactors)
     return cached["a"]
 
@@ -1907,21 +1994,48 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
     else:
         q1d = q2d = q3d = None
     where = {block.name: n for n, block in enumerate(built.blocks)}
+    devices = [getattr(block, "device", None) for block in built.blocks]
+    # 多块落在不止一张设备上才走逐接口交换；全部在同一个设备（包括显式指定的单张卡）
+    # 仍用整轮一个 jit，和原来的单设备路径一致
+    multi_device = len({(d.platform, d.id) for d in devices if d is not None}) > 1
 
     def mover(plan):
         """把一组 (接收块号, 供体块号, 槽下标, 源下标) 编成一个函数：每条写入从供体的
-        快照读、往接收块写，返回新的各块状态。整轮编成一个函数：接口多、块小时，逐条
-        在 jit 外做会被宿主开销压倒。没有写入时是原样返回（互不相连的块没有交换表）。"""
-        plan = [(recv, give, jnp.asarray(slots), jnp.asarray(sources))
-                for recv, give, slots, sources in plan]
+        快照读、往接收块写，返回新的各块状态。单设备时整轮编成一个 jit：接口多、块小时，
+        逐条在 jit 外做会被宿主开销压倒。多设备时各块数组在自己的卡上，跨卡的切片先搬到
+        接收块设备再写入（不放进一个 jit，因为 JAX 不会把一次 jit 拆到多个设备上执行）。
+        没有写入时是原样返回（互不相连的块没有交换表）。"""
+        if not multi_device:
+            plan = [(recv, give, jnp.asarray(slots), jnp.asarray(sources))
+                    for recv, give, slots, sources in plan]
 
-        def move(*states):                     # 读的都是交换前的快照
+            def move(*states):                     # 读的都是交换前的快照
+                out = list(states)
+                for recv, give, slots, sources in plan:
+                    out[recv] = out[recv].at[(slice(None),) + tuple(slots)].set(
+                        states[give][(slice(None),) + tuple(sources)])
+                return tuple(out)
+            return jax.jit(move)
+        items = []
+        for recv, give, slots, sources in plan:
+            dst, src = devices[recv], devices[give]
+            # 下标数组放到各自设备上；宿主端逐次高级索引每次要 1-2 ms，编进 jit 后约 0.1 ms
+            slot_rows = tuple(jax.device_put(np.asarray(row), dst) for row in slots)
+            source_rows = tuple(jax.device_put(np.asarray(row), src) for row in sources)
+            gather = jax.jit(lambda state, rows=source_rows: state[(slice(None),) + rows])
+            scatter = jax.jit(lambda state, value, rows=slot_rows:
+                              state.at[(slice(None),) + rows].set(value))
+            items.append((recv, give, dst, src, gather, scatter))
+
+        def move(*states):                         # 读的都是交换前的快照
             out = list(states)
-            for recv, give, slots, sources in plan:
-                out[recv] = out[recv].at[(slice(None),) + tuple(slots)].set(
-                    states[give][(slice(None),) + tuple(sources)])
+            for recv, give, dst, src, gather, scatter in items:
+                value = gather(states[give])
+                if dst is not None and (src is None or dst != src):
+                    value = jax.device_put(value, dst)
+                out[recv] = scatter(out[recv], value)
             return tuple(out)
-        return jax.jit(move)
+        return move
 
     swap_plan = [(where[t.interface.zone], where[t.interface.donor_zone],
                   t.slots, t.sources) for t in built.tables]
@@ -2053,7 +2167,8 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
         路径整轮编成一个函数；急切路径按 ``tables`` 的顺序。"""
         if order is None:
             return list(kernels.swap(*pieces))
-        swapped = exchange(tables, dict(zip(names, pieces)))
+        swapped = exchange(tables, dict(zip(names, pieces)),
+                           devices=dict(zip(names, kernels.devices)))
         return [swapped[name] for name in names]
 
     def get_ready(stage, history=None):
@@ -2086,9 +2201,10 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
                          "stage functions; build the kernels after init.configure_runtime set "
                          "the precision mode")
     # 两种模式都走增量形式：状态存 FP32；two-float 另带一份 lo（pair 的低位）
-    raw = [jnp.asarray(q, dtype=jnp.float32) for q in raw]
-    carry = ([jnp.zeros_like(q) if lo is None else jnp.asarray(lo[name], jnp.float32)
-              for name, q in zip(names, raw)] if paired else None)
+    devices = kernels.devices
+    raw = [_put_state(q, devices[n]) for n, q in enumerate(raw)]
+    carry = ([jnp.zeros_like(q) if lo is None else _put_state(lo[name], devices[n])
+              for n, (name, q) in enumerate(zip(names, raw))] if paired else None)
     kept = []                    # 增量形式要用到前两个阶段的右端项：三个都留到整步末尾
     force, viscous, fluxes, prepared, audits = [], [], [], [], []
     stage, first, second = raw, None, None

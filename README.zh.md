@@ -4,12 +4,12 @@
 
 `openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
-**V1.0.0 版本。** 当前范围：只支持单 GPU（暂不支持多 GPU），只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。
+**V1.0.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。
 
 ## 主要特性与优势
 
 - **多块 CGNS 网格**：支持单 zone 或多 zone，zone 之间 1 对 1 接口在每个 RK 阶段同步交换鬼胞，支持块内周期轴，曲线坐标度量由网格坐标自动计算。
-- **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。
+- **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按轮询分到可见设备，每块的状态和核函数都留在自己的设备上。
 - **格式丰富**：无粘 `UP7`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
 - **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`、`les-qkm`。
 - **湍流入口**：数字滤波入口（配合目标剖面），以及定常入口剖面、等温壁、远场与出口边界。
@@ -62,12 +62,22 @@ python -m openjaxTur.main --config input.json
 
 程序会打印启动信息（设备、格式、精度策略、CFL 数），每隔 `kstep_show` 步打印每块的诊断行，每隔 `kstep_save` 步写出检查点 `<网格文件名主干>-istep-XXXXXXXX.npz`。每步还会检查各块内区物性（有限、rho>0、T>0）：出现 T≤0、密度非正或非有限数立即停算，把该步写成 `<前缀>-bad-istep-XXXXXXXX.npz` 后报 `runtime error (invalid state)` 退出。
 
-单 GPU 上可在 Linux 原生环境或 WSL 的 bash 里后台启动：
+可在 Linux 原生环境或 WSL 的 bash 里后台启动：
 
 ```bash
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 ```
+
+### 多 GPU 运行
+
+对于多块网格且 JAX 能看到多张设备时，各块自动分到可见 GPU 上：邻近块尽量留在同一张卡，各卡负载尽量均匀。分配最小化跨卡接口权重（接口点数），并约束最大/平均负载比不超过 1.2（链状排布的块切成连续几段）。每块的状态、two-float 低位、度量/面积系数、数字滤波入口和统计累加和都留在自己的设备上；块间鬼胞用逐接口 gather/scatter jit 加 `jax.device_put` 跨卡拷贝。单块和单设备运行仍走原来的单 jit 路径。
+
+- 启动信息会打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=50.0%, ...` 和 `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`。
+- 启动 Python 前可用 `CUDA_VISIBLE_DEVICES` 控制设备，或在 `input.json` 的可选 `parallel` 组里指定：`parallel.gpus` 是可用可见设备下标（缺省为全部可见设备），`parallel.assign` 是 `"auto"`（缺省）、按 zone 顺序的设备下标列表（如 `[0, 0, 1, 1]`）或块名到设备下标的对象（如 `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`）；手动给的下标必须落在 `parallel.gpus` 里（给了这个键时）。单块网格给 `parallel.*` 会报错、固定在一张设备上；只用一张设备或 `parallel` 只选一张卡时仍走单 jit 交换路径。
+- 每个块必须能放进一张 GPU：单 zone 内部不做区域分解。
+- 建议设置 `XLA_PYTHON_CLIENT_PREALLOCATE=false`，让每张可见 GPU 按需分配显存，而不是启动时预先占用一大块。
+- 连续推进时多卡结果与相同网格和配置的单设备运行逐位一致；从检查点续算的结果在舍入误差内一致。
 
 ## 配置参考
 
@@ -85,6 +95,7 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `statistics` | `istride`、`time_mean` |
 | `collection` | `N_coll`、`time_coll`、`stridecoll`、`slices` |
 | `digitalfilter` | `target`、`seed`、`temperature`、`u0`、`period`、`initial` |
+| `parallel` | 仅多块网格：`gpus`（可见设备下标，缺省全部可见设备）、`assign`（`"auto"`、按 zone 顺序的设备下标列表，或块名到下标的对象） |
 
 常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
 
@@ -261,6 +272,8 @@ V1.0 整套代码开发耗时约一个月，借助 AI 编程代理完成。整�
 
 - [OpenCFD-IMECH](https://github.com/OpenCFD-IMECH)：中国科学院力学研究所的高精度 CFD 程序 OpenCFD，本项目的数值方法、边界处理和验证算例均以其为参照。
 - [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine)：感谢好友。
+
+感谢 [ouyangjiahong26](https://github.com/ouyangjiahong26)：Linux / JAX 兼容性修复和第一版块级多 GPU 运行时（PR #5、#6）。
 
 ## 许可
 

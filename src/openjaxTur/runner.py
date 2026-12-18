@@ -17,6 +17,7 @@ block stage by stage (:func:`multiblock.solve_step`).
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import jax
@@ -104,6 +105,15 @@ def _turbulence_for_cgns(args, built, order):
     return _mu_t_for_blocks(args, built, order), getattr(args, "prt", None)
 
 
+def _block_device(block):
+    """块设备上下文：装配期提前建的 jnp 常量落在块自己的设备上。
+
+    单设备（``block.device`` 是 None）用空上下文，行为与以前完全一样。
+    """
+    device = getattr(block, "device", None)
+    return nullcontext() if device is None else jax.default_device(device)
+
+
 def _mu_t_for_blocks(args, built, order):
     """逐块的涡黏回调（存盘算 mu_t 用）：每块各造一份，几何按本块取。
 
@@ -117,30 +127,33 @@ def _mu_t_for_blocks(args, built, order):
     params = physical_params(args)
     out = []
     for block in built.blocks:
-        dxs, faces = block.dxs, block.faces
-        if model == "bl":
-            out.append(turbulentModel.bl_callback(
-                block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
-                dif_bound=block.execution.band, order=order,
-                dif_axis_map=block.dif_axis_map,
-                coords=getattr(block, "coords", None)))
-        elif model == "sa":
-            out.append(turbulentModel.sa_mu_t_callback())
-        elif model == "sst":
-            out.append(turbulentModel.sst_mu_t_callback(
-                block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
-                dif_bound=block.execution.band, order=order,
-                dif_axis_map=block.dif_axis_map,
-                coords=getattr(block, "coords", None)))
-        elif model == "les-qkm":
-            out.append(turbulentModel.qkm_mu_t_callback(dxs, prt))
-        else:
-            out.append(turbulentModel.les_callback(
-                dxs, tuple(block.grid.shape[1:]), model=model, grid=block.grid,
-                params=params, faces=faces, metrics=block.metrics,
-                dif_bound=block.execution.band, order=order,
-                dif_axis_map=block.dif_axis_map,
-                coords=getattr(block, "coords", None)))
+        # 回调在装配期就把滤波宽度、壁面距离等几何量算成 jnp 常量；放到块自己的设备上建，
+        # 不让它们全部落在默认设备 0 上
+        with _block_device(block):
+            dxs, faces = block.dxs, block.faces
+            if model == "bl":
+                out.append(turbulentModel.bl_callback(
+                    block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
+                    dif_bound=block.execution.band, order=order,
+                    dif_axis_map=block.dif_axis_map,
+                    coords=getattr(block, "coords", None)))
+            elif model == "sa":
+                out.append(turbulentModel.sa_mu_t_callback())
+            elif model == "sst":
+                out.append(turbulentModel.sst_mu_t_callback(
+                    block.grid, params, faces=faces, dxs=dxs, metrics=block.metrics,
+                    dif_bound=block.execution.band, order=order,
+                    dif_axis_map=block.dif_axis_map,
+                    coords=getattr(block, "coords", None)))
+            elif model == "les-qkm":
+                out.append(turbulentModel.qkm_mu_t_callback(dxs, prt))
+            else:
+                out.append(turbulentModel.les_callback(
+                    dxs, tuple(block.grid.shape[1:]), model=model, grid=block.grid,
+                    params=params, faces=faces, metrics=block.metrics,
+                    dif_bound=block.execution.band, order=order,
+                    dif_axis_map=block.dif_axis_map,
+                    coords=getattr(block, "coords", None)))
     return out
 
 
@@ -152,16 +165,17 @@ def _tur_rhs_for_cgns(args, built, order):
     params = physical_params(args)
     out = []
     for block in built.blocks:
-        common = dict(faces=block.faces, dxs=block.dxs, metrics=block.metrics,
-                      dif_bound=block.execution.band,
-                      dif_axis_map=block.dif_axis_map, order=order,
-                      coords=getattr(block, "coords", None))
-        if model == "sa":
-            out.append(turbulentModel.sa_callback(block.grid, params, **common))
-        elif model == "sst":
-            out.append(turbulentModel.sst_callback(block.grid, params, **common))
-        else:
-            out.append(turbulentModel.qkm_callback(block.grid, **common))
+        with _block_device(block):
+            common = dict(faces=block.faces, dxs=block.dxs, metrics=block.metrics,
+                          dif_bound=block.execution.band,
+                          dif_axis_map=block.dif_axis_map, order=order,
+                          coords=getattr(block, "coords", None))
+            if model == "sa":
+                out.append(turbulentModel.sa_callback(block.grid, params, **common))
+            elif model == "sst":
+                out.append(turbulentModel.sst_callback(block.grid, params, **common))
+            else:
+                out.append(turbulentModel.qkm_callback(block.grid, **common))
     return out
 
 
@@ -334,6 +348,12 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
         else:
             inlet = digitalfilter.initial_state(digital, args.digitalfilter_seed)
         started = replace(started, inlet=inlet)
+        digital_block = next((block for block in started.blocks
+                              if block.execution.digital is not None), None)
+        if digital_block is not None and digital_block.device is not None:
+            inlet = jax.tree_util.tree_map(
+                lambda value: jax.device_put(value, digital_block.device), inlet)
+            started = replace(started, inlet=inlet)
         if digital.stream is not None:
             # 初场扰动：stream 只在从头算而且 initial > 0 的这条路径上
             # 不是 None，续算和 initial=0（缺省）都不到这里；"profile" 模式根本没有 digital。
@@ -346,9 +366,8 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
             started = replace(started, cons=cons)
     paired = config.mode() == config.MODE_TWO_FLOAT
     # 状态一律按 FP32 存（两种模式都是）；two-float 另带一份 lo（pair 的低位）
-    cons = {name: (q.astype(np.float32) if isinstance(q, np.ndarray)
-                   else jnp.asarray(q, dtype=jnp.float32))
-            for name, q in cons.items()}
+    cons = {block.name: multiblock._put_state(cons[block.name], block.device)
+            for block in started.blocks}
     lo = None
     if paired:
         lo = {name: jnp.zeros_like(q) for name, q in cons.items()}
@@ -358,7 +377,8 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
                 print("note: the mesh or Cv changed since the restart checkpoint was written; its "
                       "pair low part is dropped and starts at zero")
             else:
-                lo = {name: jnp.asarray(lo_start[name], dtype=jnp.float32) for name in cons}
+                lo = {block.name: multiblock._put_state(lo_start[block.name], block.device)
+                      for block in started.blocks}
         elif getattr(args, "restart", None) and not io.has_lo(args.restart):
             print("note: the restart checkpoint holds no pair low part; it starts at zero")
         started = replace(started, lo=lo)
@@ -384,7 +404,7 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
     _report_cfl(cons, started.blocks, started.params, args.dt)
     compile_started = time.time()
     _warm_up(started.step_once, cons, args.dt, args, t, started.where, inlet=started.inlet,
-             lo=lo)
+             lo=lo, blocks=started.blocks)
     # 所有编译都在预热那一步完成（见 _warm_up）：它花的时间就是编译耗时，打出来
     print(f"compile-time={time.time() - compile_started:.2f}s")
     return replace(started, cons=cons, t=t, step=step, lo=lo,
@@ -434,21 +454,33 @@ def _scheme_text(args) -> str:
     return text
 
 
-def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None):
+def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=None):
     """进循环以前先用起点状态空走一步、结果丢掉：所有编译都在这一步完成，编译出的错和第一步
     跑出来的错分得开。起点各拷一份再交出去：单块的整步 jit 会把输入的缓冲捐掉。两边都在续算、
     报 CFL 以后从实际起点预热。数字滤波的运行把入口的状态原样传给
     step_once（整步的 jit 不捐它，推进返回新的一份，原来那份不动），返回的新状态丢掉：预热
     不能推进真实的状态。``comp`` 是「FP32 状态 + 补偿阶段更新」的补偿项，同样各拷一份。"""
+    def copy(value, block):
+        array = jnp.array(value)
+        if block is not None and block.device is not None:
+            array = jax.device_put(array, block.device)
+        return array
+
     try:
-        fresh = {name: jnp.array(q) for name, q in cons.items()}
+        if blocks is None:
+            fresh = {name: jnp.array(q) for name, q in cons.items()}
+        else:
+            fresh = {block.name: copy(cons[block.name], block) for block in blocks}
         if lo is None:
             if inlet is None:
                 step_once(fresh, dt)
             else:
                 step_once(fresh, dt, inlet)
         else:
-            fresh_lo = {name: jnp.array(c) for name, c in lo.items()}
+            if blocks is None:
+                fresh_lo = {name: jnp.array(c) for name, c in lo.items()}
+            else:
+                fresh_lo = {block.name: copy(lo[block.name], block) for block in blocks}
             if inlet is None:
                 step_once(fresh, fresh_lo, dt)
             else:
@@ -552,6 +584,21 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         f"case={args.case} blocks={len(built.blocks)}",
         f"{_scheme_text(args)} viscous={vis_order is not None} precision={config.precision_name()}",
         f"flux_scale={tuple(setup.flux_scale)}"]
+    info = getattr(built, "parallel_info", None) or {}
+    if any(block.device is not None for block in built.blocks):
+        lines.append("device-map=" + ", ".join(
+            f"{block.name}->{block.device.platform}:{block.device.id}"
+            for block in built.blocks))
+        totals = info.get("totals") or {}
+        total = sum(totals.values())
+        if total:
+            lines.append("device-load=" + ", ".join(
+                f"gpu:{index}={100.0 * load / total:.1f}%"
+                for index, load in sorted(totals.items())))
+        lines.append(
+            f"parallel=assign={info.get('mode')} gpus={list(info.get('usable', []))} "
+            f"cut-interfaces={info.get('cut_interfaces', 0)} "
+            f"cut-points={info.get('cut_points', 0)}")
     if vis_order is not None:
         lines.append(f"vis-order={args.vis_order} Re={params.Re} Ama={params.Ama} "
                      f"Ref_T={params.Ref_T} Pr={params.Pr}")
