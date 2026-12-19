@@ -748,7 +748,11 @@ def _van_driest_damping_sq(rho, mu, derivs, dw, walls, grid, a_plus=LES_A_PLUS):
     sqrt(mu_w*|du_t/dn|_w/rho_w)（壁面法向 j，切向 u、w）。dw 是 wall_distance 的
     全场距离；没有壁面时返回全 1。壁面层 dw=0 -> y+=0 -> f_D=0，mu_sgs 在壁面严格为 0。
     """
-    out = jnp.ones_like(rho, dtype=jnp.result_type(rho, mu, dw))
+    # dw 来自曲线坐标/壁面距离，可能是 FP64；阻尼按 rho/mu 的精度算，不能把整条
+    # 黏性通量链（mu_t -> Ev）抬成 FP64。
+    dtype = jnp.result_type(rho, mu)
+    dw = jnp.asarray(dw, dtype=dtype)
+    out = jnp.ones_like(rho, dtype=dtype)
     if grid is None or not walls:
         return out
     rho_s = jnp.where(rho > 0.0, rho, 1.0)
@@ -800,16 +804,19 @@ def les_callback(dxs, shape, model="les-sm", grid=None, params=None, faces=None,
         return base
     dw = wall_distance(grid.shape[1:], faces, grid, dxs, coords=coords)
     if damp == "wall_zero":
-        wall_mask = jnp.where(dw <= 0.0, 0.0, 1.0)
+        # 布尔掩码（1 字节/点），乘的时候再转成 mu_t 的精度，避免 FP64 常量/输出。
+        wall_mask = dw > 0.0
 
         def mu_t_fn(rho, u, v, w, mu, derivs, state):
-            return base(rho, u, v, w, mu, derivs, state) * wall_mask
+            mu_t = base(rho, u, v, w, mu, derivs, state)
+            return mu_t * wall_mask.astype(mu_t.dtype)
 
         return mu_t_fn
     if damp == "van_driest":
         def mu_t_fn(rho, u, v, w, mu, derivs, state):
             mu_t = base(rho, u, v, w, mu, derivs, state)
-            return mu_t * _van_driest_damping_sq(rho, mu, derivs, dw, walls, grid)
+            damping = _van_driest_damping_sq(rho, mu, derivs, dw, walls, grid)
+            return mu_t * damping.astype(mu_t.dtype)
 
         return mu_t_fn
     raise ValueError(f"unknown wall_damping: {damp!r}; options: van_driest/wall_zero/none")
@@ -903,17 +910,22 @@ def dsm_cs2(u, v, w, derivs, delta, dxs, order=6, alpha=DSM_ALPHA,
 
     LM = L[0] * M[0] + L[1] * M[1] + L[2] * M[2] + 2.0 * (L[3] * M[3] + L[4] * M[4] + L[5] * M[5])
     MM = M[0] * M[0] + M[1] * M[1] + M[2] * M[2] + 2.0 * (M[3] * M[3] + M[4] * M[4] + M[5] * M[5])
-    den = jnp.maximum(2.0 * delta * delta * MM, 1e-300)
+    den = jnp.maximum(2.0 * delta * delta * MM, 1e-30)
     return jnp.maximum(-LM / den, cs_min)
 
 def dsm_mu_t(rho, u, v, w, derivs, delta, dxs, order=6, alpha=DSM_ALPHA,
              metrics=None, dif_bound=None, dif_axis_map=(0, 1, 2)):
     # Dynamic Smagorinsky eddy viscosity: mu_sgs = rho * Cs^2 * Delta^2 * |S|
-    delta = jnp.asarray(delta, dtype=jnp.result_type(rho, derivs[0]))
+    dtype = jnp.result_type(rho, derivs[0])
+    delta = jnp.asarray(delta, dtype=dtype)
+    # 度量（来自曲线网格）可能是 FP64 的主机常量；test-filter 的物理梯度必须和
+    # 黏性通量链同精度，否则 CS^2 与 mu_t 被抬成 FP64、Ev 翻倍占显存。
+    if metrics is not None:
+        metrics = {key: jnp.asarray(value, dtype=dtype) for key, value in metrics.items()}
     Smag = strain_rate_magnitude(derivs)
     cs2 = dsm_cs2(u, v, w, derivs, delta, dxs, order=order, alpha=alpha,
                   metrics=metrics, dif_bound=dif_bound, dif_axis_map=dif_axis_map)
-    return rho * cs2 * delta * delta * Smag
+    return (rho * cs2 * delta * delta * Smag).astype(dtype)
 
 def _les_dsm_callback(dxs, shape, order=6, alpha=DSM_ALPHA, metrics=None,
                       dif_bound=None, dif_axis_map=(0, 1, 2), **_):

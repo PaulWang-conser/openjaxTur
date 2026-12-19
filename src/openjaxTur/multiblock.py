@@ -58,8 +58,8 @@ from .mesh import (COORD_KEYS, METRIC_KEYS, CgnsError, CgnsZone, bc_kind, check_
                    shift_periodic_coords, side_of_face)
 from .schemes import HYBRID_SCHEME, HYBRID_THETAS, theta_with_ghost_layer
 from .solver import (hybrid_theta_inner, inviscid_rhs, rk3_q1, rk3_q1_exact, rk3_q1_pair,
-                     rk3_q2, rk3_q2_exact, rk3_q2_pair, rk3_q3, rk3_q3_exact,
-                     rk3_q3_pair, scales_from_sizes)
+                     rk3_q1_pair_hi, rk3_q2, rk3_q2_exact, rk3_q2_pair, rk3_q2_pair_hi,
+                     rk3_q3, rk3_q3_exact, rk3_q3_pair, scales_from_sizes)
 from .viscous import viscous_divergence, viscous_fluxes
 
 CUT, SELF = "cut", "self"             # 接口的类别：块间的普通切口、块内自连接（周期）
@@ -2046,15 +2046,19 @@ def divergence_sum_kernel(block, order, built=None):
     execution = block.execution
     if built is not None and block.metrics is not None:
         m = _device_metrics(built, block)
+        # lean 路径的 du 在调用后不再被读：捐出它（形状与输出相同，XLA 能直接
+        # 复用这块缓冲）。ev 是 12 分量、输出是 5 分量，形状对不上，捐了也用不了。
         inner = jax.jit(lambda ev, du, m: du + viscous_divergence(
             ev, block.grid, axes=block.axes, dx=block.dxs, order=order,
             metrics=m, dif_bound=execution.band,
-            dif_axis_map=block.dif_axis_map, dtype=block.viscous_dtype))
+            dif_axis_map=block.dif_axis_map, dtype=block.viscous_dtype),
+            donate_argnums=(1,))
         return lambda ev, du: inner(ev, du, m)
     return jax.jit(lambda ev, du: du + viscous_divergence(
         ev, block.grid, axes=block.axes, dx=block.dxs, order=order,
         metrics=block.metrics, dif_bound=execution.band,
-        dif_axis_map=block.dif_axis_map, dtype=block.viscous_dtype))
+        dif_axis_map=block.dif_axis_map, dtype=block.viscous_dtype),
+        donate_argnums=(1,))
 
 
 def _pad_theta(theta, periodic):
@@ -2104,7 +2108,9 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
     q1, q2, q3 = jax.jit(rk3_q1), jax.jit(rk3_q2), jax.jit(rk3_q3)
     # 两种 FP32 模式都走增量形式：two-float 用 pair 状态，fp32-exact-coeff 用单 FP32 + 精确系数
     if config.mode() == config.MODE_TWO_FLOAT:
-        q1d, q2d, q3d = (jax.jit(rk3_q1_pair), jax.jit(rk3_q2_pair), jax.jit(rk3_q3_pair))
+        # 中间阶段态只读高位（q3 才回交 hi/lo），前两段只返回高位，省掉一份低位输出。
+        q1d, q2d, q3d = (jax.jit(rk3_q1_pair_hi), jax.jit(rk3_q2_pair_hi),
+                         jax.jit(rk3_q3_pair))
     elif config.mode() == config.MODE_EXACT_COEFF:
         q1d, q2d, q3d = (jax.jit(rk3_q1_exact), jax.jit(rk3_q2_exact), jax.jit(rk3_q3_exact))
     else:
@@ -2479,6 +2485,16 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
         else:
             ready, state = (get_ready(stage, histories[index]) if inlet is not None
                             else get_ready(stage))
+        if lean:
+            # 交换后的 state 是后续唯一需要的阶段态：prepare 的副本、本阶段的旧态
+            # 在这里放手。多块逐段调度没有整步 jit 的跨段活性分析，Python 局部
+            # 引用不放就会让整场缓冲同时占着好几份（逐阶段显存峰值主要来自这里）。
+            del ready
+            stage = None
+            if index == 1:
+                first = None
+            elif index == 2:
+                second = None
         # 混合格式：状态 halo 到位后先算节点 θ（内区 + 沿接口换来的一层），三个方向共用
         nodes = None if kernels.theta_nodes is None else kernels.theta_nodes(state)
         fused = getattr(kernels, "rhs_flux", None)
@@ -2494,11 +2510,22 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
             du = [rhs(q) for rhs, q in zip(kernels.rhs, state)]
         else:
             du = [rhs(q, field) for rhs, q, field in zip(kernels.rhs, state, nodes)]
+        if kernels.vis_order is not None and fused is None:
+            own = [flux(q) for flux, q in zip(kernels.flux, state)]
+        if lean:
+            # 状态与 θ 节点场到此已读完（融合核同时给出 du 与 Ev）：后面的
+            # 交换/散度只用 du、own，先把这两份放了。有输运方程或源项时还会读
+            # state，保持原路径。融合核的 both 列表里还各攥着 (du, ev) 一对，
+            # 不清掉的话交换完的 old ev 在散度阶段仍被引用，白占一份 12 分量场。
+            nodes = None
+            if fused is not None:
+                both = None
+            if not kernels.tur_rhs and not kernels.has_source:
+                state = None
         if kernels.vis_order is not None:
-            if fused is None:
-                own = [flux(q) for flux, q in zip(kernels.flux, state)]
             moved = swap_all(own, ev=True)
             if lean:
+                own = None
                 # 散度的 jit 直接输出合计的右端项，黏性分项不落地
                 du = [total(ev, q) for total, ev, q in zip(kernels.divergence_sum, moved, du)]
                 del own, moved
@@ -2539,7 +2566,7 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
             # 源项加完，RHS 仍明确舍到 FP32
             du = [item.astype(jnp.float32) for item in du]
         if lean:
-            del ready, state          # 这一阶段的准备态：读者都在本阶段，下一阶段开始以前放手
+            state = None              # 这一阶段的准备态：读者都在本阶段，下一阶段开始以前放手
         else:
             force.append(dict(zip(names, du)))
             prepared.append(dict(zip(names, state)))
@@ -2547,7 +2574,7 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
         kept.append(du)               # 增量形式：这一阶段的右端项留到整步末尾（引用在 kept 里）
         if index == 0:
             if paired:
-                first = [kernels.q1d(raw[n], carry[n], dt, du[n])[0] for n in range(count)]
+                first = [kernels.q1d(raw[n], carry[n], dt, du[n]) for n in range(count)]
             else:
                 first = [kernels.q1d(raw[n], dt, du[n]) for n in range(count)]
             stage = first
@@ -2555,7 +2582,7 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
                 del du                # 第一阶段的右端项：q1 读完就没有读者了
         elif index == 1:
             if paired:
-                second = [kernels.q2d(raw[n], carry[n], dt, kept[0][n], du[n])[0] for n in range(count)]
+                second = [kernels.q2d(raw[n], carry[n], dt, kept[0][n], du[n]) for n in range(count)]
             else:
                 second = [kernels.q2d(raw[n], dt, kept[0][n], du[n]) for n in range(count)]
             stage = second
@@ -2570,6 +2597,8 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
             lo_out.append(l3)
         comp_final = dict(zip(names, lo_out))
         del kept, carry, lo_out
+        if lean:
+            del du, second, raw      # q3 读完：整步起点、两个阶段态和第三阶段的右端项都放手
     else:
         third = [kernels.q3d(raw[n], dt, kept[0][n], kept[1][n], kept[2][n]) for n in range(count)]
         if lean:
