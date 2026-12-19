@@ -61,6 +61,7 @@ class StartedRun:
     mu_t_fn: object = None             # 湍流涡黏回调（存盘时算 mu_t 用）；层流是 None
     effective_vis_order: int = 6       # 粘性导数的阶数（存盘时算 mu_t 用）
     restart_turbulence: dict = None    # 续算读回的湍流字段：mu_t/transport/model/recorded
+    prepared_step_once: Any = None     # 多块第 2 步起省掉首阶段冗余跨卡交换的步进函数
 
 
 def temperature_violation(count, first_flat, nj, nk):
@@ -74,16 +75,16 @@ def temperature_violation(count, first_flat, nj, nk):
     return stage, rest // nk
 
 
-def _valid_check(block, paired):
+def _valid_check(block, paired, cv=None):
     """一块的状态快检 jit：内区物性有限、rho > 0、T > 0，归约成一个布尔标量。
 
     每块按自己的网格形状编一次，每步只调度一次；原来那十来个逐元素 op 在宿主端逐个
     急切分发（多卡时每块在各自设备上跑）。two-float 时把高位与低位相加（lo 非 None）；
-    T 的算法同 boundary.primitive。
+    T 的算法同 boundary.primitive。给出 ``cv`` 时直接闭包为常量，避免每步传主机标量。
     """
     inner = block.grid.inner()
 
-    def compute(q, low, cv):
+    def compute(q, low, cv_val):
         data = q[inner]
         if low is not None:
             data = data + low[inner]
@@ -93,38 +94,68 @@ def _valid_check(block, paired):
         v = data[2] / rho_safe
         w = data[3] / rho_safe
         temp = ((data[4] - 0.5 * rho_safe * (u * u + v * v + w * w))
-                / (rho_safe * cv))
+                / (rho_safe * cv_val))
         return (jnp.isfinite(data).all()
                 & (rho > 0.0).all()
                 & jnp.isfinite(temp).all()
                 & (temp > 0.0).all())
 
+    if cv is not None:
+        fixed_cv = float(cv)
+        if paired:
+            return jax.jit(lambda q, low: compute(q, low, fixed_cv))
+        return jax.jit(lambda q: compute(q, None, fixed_cv))
     if paired:
-        return jax.jit(lambda q, low, cv: compute(q, low, cv))
-    return jax.jit(lambda q, cv: compute(q, None, cv))
+        return jax.jit(lambda q, low, cv_val: compute(q, low, cv_val))
+    return jax.jit(lambda q, cv_val: compute(q, None, cv_val))
 
 
-def _state_valid(cons, lo, blocks, params, checks):
+@jax.jit
+def _reduce_flags(flags):
+    return jnp.all(jnp.stack(flags))
+
+
+@jax.jit
+def _reduce_flags_with_cold(cold_count, flags):
+    return (cold_count == 0) & jnp.all(jnp.stack(flags))
+
+
+@jax.jit
+def _sum_cold(counts):
+    return jnp.sum(jnp.stack(counts))
+
+
+def _collect_valid_flags(cons, lo, blocks, checks, target, cv=None):
+    """按块执行快检并把布尔标量汇到 ``target`` 设备上。"""
+    flags = []
+    for index, block in enumerate(blocks):
+        if lo is None:
+            good = checks[index](cons[block.name]) if cv is None else checks[index](cons[block.name], cv)
+        else:
+            good = (checks[index](cons[block.name], lo[block.name]) if cv is None
+                    else checks[index](cons[block.name], lo[block.name], cv))
+        if target is not None:
+            device = getattr(block, "device", None)
+            if device is None or (device.platform, device.id) != (target.platform, target.id):
+                good = jax.device_put(good, target)
+        flags.append(good)
+    return tuple(flags)
+
+
+def _state_valid(cons, lo, blocks, params, checks, *, closed_cv=False):
     """每步快检各块内区：状态全部有限、rho > 0、T > 0。全部合法返回 True。
 
     ``checks`` 是 :func:`_valid_check` 编好的逐块快检（``advance.run`` 建一次）。
     各块的布尔标量汇到同一张卡相与，整步只取回主机一次（多卡时不同设备上的布尔量
     不能直接相与）；只查物性是否还可推进，不替代存盘步的完整检查。
     """
+    if not blocks:
+        return True
     target = next((device for device in (getattr(block, "device", None) for block in blocks)
                    if device is not None), None)
-    combined = None
-    for index, block in enumerate(blocks):
-        if lo is None:
-            good = checks[index](cons[block.name], params.Cv)
-        else:
-            good = checks[index](cons[block.name], lo[block.name], params.Cv)
-        if target is not None:
-            device = getattr(block, "device", None)
-            if device is None or (device.platform, device.id) != (target.platform, target.id):
-                good = jax.device_put(good, target)
-        combined = good if combined is None else (combined & good)
-    return True if combined is None else bool(combined)
+    flags = _collect_valid_flags(cons, lo, blocks, checks, target,
+                                 cv=None if closed_cv else params.Cv)
+    return bool(flags[0] if len(flags) == 1 else _reduce_flags(flags))
 
 
 def _save_bad_state(started, cons, lo, t, step, dt):
@@ -199,55 +230,87 @@ def run(started: StartedRun, converted_sink=None):
     inlet = started.inlet              # 数字滤波入口在 tₙ 的状态；没开是 None
     lo = started.lo                    # two-float 模式的 pair 低位；别的模式是 None
     t0 = time.time()
-    valid_checks = [_valid_check(block, lo is not None) for block in blocks]
+    valid_checks = [_valid_check(block, lo is not None, cv=params.Cv) for block in blocks]
+    digital_dev = next((getattr(block, "device", None) for block in blocks
+                        if getattr(block.execution, "digital", None) is not None
+                        and getattr(block, "device", None) is not None), None)
+    check_target = digital_dev or next(
+        (getattr(block, "device", None) for block in blocks
+         if getattr(block, "device", None) is not None), None)
+    kstep_check = getattr(args, "kstep_check", 1) or 1
+    pending_colds = []
+    prepared = False
     # 上一条显示行的时间和步号：两条显示行之间平均每步走多久。步号从起步的算起，续算时不是 0
     shown_at, shown_step = t0, step
     while step < started.total_steps:
         dt = min(args.dt, args.end_time - t)
         previous = t
         cold = None
+        stepper = (started.prepared_step_once
+                   if (prepared and started.prepared_step_once is not None)
+                   else started.step_once)
         try:
             if lo is None:
                 if inlet is None:
-                    cons = started.step_once(cons, dt)
+                    cons = stepper(cons, dt)
                 else:
                     # 数字滤波：状态跟着步走；cold 是 (非法点的个数, 第一个的
                     # 展平位置)，由 temperature_violation 解出阶段和行
-                    cons, inlet, cold = started.step_once(cons, dt, inlet)
+                    cons, inlet, cold = stepper(cons, dt, inlet)
             elif inlet is None:
                 # two-float：lo 跟着步走，step_once 多拿一份 lo、多交回一份新的
-                cons, lo = started.step_once(cons, lo, dt)
+                cons, lo = stepper(cons, lo, dt)
             else:
-                cons, lo, inlet, cold = started.step_once(cons, lo, dt, inlet)
+                cons, lo, inlet, cold = stepper(cons, lo, dt, inlet)
         except Exception as exc:
             raise RuntimeExecutionError(
                 "runtime error (time stepping): "
                 f"case={args.case} step={step + 1} t={t} dt={dt} {started.where} "
                 f"original exception={type(exc).__name__}: {exc}") from exc
+        prepared = True
         if cold is not None:
-            violation = temperature_violation(cold[0], cold[1], started.digital.plan.nj,
-                                              started.digital.plan.nk)
-            if violation is not None:
-                # χ 不为 0 时每步查一次：不是正数或不是有限数就停算，写出阶段和行
-                stage, row = violation
-                where = ("midpoint (t+dt/2)" if stage == 0 else "endpoint (t+dt)")
-                raise RuntimeExecutionError(
-                    "runtime error (digital filter inflow): "
-                    f"case={args.case} step={step + 1} t={t} dt={dt} {started.where} "
-                    f"the inlet temperature of row {row} is non-positive or non-finite in the "
-                    f"{where} stage")
+            pending_colds.append((cold, step + 1, previous, dt))
         t += dt
         step += 1
-        if not _state_valid(cons, lo, blocks, params, valid_checks):
-            path, detail = _save_bad_state(started, cons, lo, t, step, dt)
-            print(f"invalid state at step {step} t={t:.6f}: "
-                  f"{detail or 'non-finite or non-positive rho/T'}; saved {path}")
-            raise RuntimeExecutionError(
-                "runtime error (invalid state): "
-                f"case={args.case} step={step} t={t} dt={dt} {started.where}; "
-                f"{detail or 'non-finite or non-positive rho/T'}; "
-                f"bad state saved to {path}")
-        if step % args.kstep_show == 0:
+        showing = step % args.kstep_show == 0
+        saving = io.time_to_save(step, args.kstep_save, step >= started.total_steps)
+        sample = (started.statistics is not None and not saving
+                  and statistics.due(started.statistics.plan, step, t))
+        slicing = started.slices is not None and slices.due(started.slices, t, previous)
+        if (step % kstep_check == 0) or showing or saving or sample or slicing:
+            flags = _collect_valid_flags(cons, lo, blocks, valid_checks, check_target)
+            if pending_colds:
+                counts = tuple(item[0][0] for item in pending_colds)
+                cold_total = counts[0] if len(counts) == 1 else _sum_cold(counts)
+                if check_target is not None and cold_total.devices() != {check_target}:
+                    cold_total = jax.device_put(cold_total, check_target)
+                ok = bool(_reduce_flags_with_cold(cold_total, flags))
+            else:
+                ok = True if not flags else bool(
+                    flags[0] if len(flags) == 1 else _reduce_flags(flags))
+            if not ok:
+                for c_pair, c_step, c_t, c_dt in pending_colds:
+                    violation = temperature_violation(
+                        c_pair[0], c_pair[1],
+                        started.digital.plan.nj, started.digital.plan.nk)
+                    if violation is not None:
+                        stage, row = violation
+                        where = ("midpoint (t+dt/2)" if stage == 0 else "endpoint (t+dt)")
+                        raise RuntimeExecutionError(
+                            "runtime error (digital filter inflow): "
+                            f"case={args.case} step={c_step} t={c_t} dt={c_dt} "
+                            f"{started.where} the inlet temperature of row {row} is "
+                            f"non-positive or non-finite in the {where} stage")
+                path, detail = _save_bad_state(started, cons, lo, t, step, dt)
+                print(f"invalid state at step {step} t={t:.6f}: "
+                      f"{detail or 'non-finite or non-positive rho/T'}; saved {path}")
+                raise RuntimeExecutionError(
+                    "runtime error (invalid state): "
+                    f"case={args.case} step={step} t={t} dt={dt} {started.where}; "
+                    f"{detail or 'non-finite or non-positive rho/T'}; "
+                    f"bad state saved to {path}")
+            pending_colds.clear()
+        if showing:
             # 先等这一步在显卡上真算完再取时间：不然排着的活记到下一段头上，前一段显示的偏小
             jax.block_until_ready(cons)
             now = time.time()
@@ -260,11 +323,8 @@ def run(started: StartedRun, converted_sink=None):
         # primitive_array 新算出来的，本来就是一份独立的显存，不和下一步要捐出去的场共用缓冲，
         # 捐出去也不影响这一份和统计累加的和）：只采样的步就停在显卡上，统计直接用它，什么都不
         # 取回主机；存盘的步从这一份一次取回成主机上的 converted，供 npz、plt、切片和库接口。
-        saving = io.time_to_save(step, args.kstep_save, step >= started.total_steps)
         # 存盘和统计同一步时不再采样：存盘要 FP64 原始量，统计再要一份 FP64 会顶爆混合精度大网格。
         # 存盘步在 20 步的统计格点上，跳过它只少 9 个样本。
-        sample = (started.statistics is not None and not saving
-                  and statistics.due(started.statistics.plan, step, t))
         stats_wide = False if sample else None
         # 按块转换、检查、累加/保存，然后立刻释放：一次性建四块的
         # on_device 会把四份原始量同时压在显存上，逐块做峰值只多一份。同一算术，只是释放时机变了。
@@ -299,12 +359,14 @@ def run(started: StartedRun, converted_sink=None):
                 bad = invalid_point(converted[index] if saving else field, wide=stats_wide)
                 if bad is None:
                     euler = cons[block.name][(slice(0, 5),) + inner[1:]]
-                    bad = invalid_point(euler, conservative=True, gamma=params.gamma)
+                    bad = invalid_point(euler, conservative=True, gamma=params.gamma,
+                                        device=getattr(block, "device", None))
                 where = ""
                 if bad is None and saving:
                     where = " when rebuilt from the values this checkpoint would write"
                     rebuilt = io.rebuilt_conservative(converted[index], params, np.float32)
-                    bad = invalid_point(rebuilt, conservative=True, gamma=params.gamma)
+                    bad = invalid_point(rebuilt, conservative=True, gamma=params.gamma,
+                                        device=getattr(block, "device", None))
                 if bad is not None:
                     raise RuntimeExecutionError(
                         f"runtime error ({'saving checkpoint' if saving else 'statistics'}): "
@@ -407,7 +469,7 @@ def run(started: StartedRun, converted_sink=None):
                         f"case={args.case} step={step} t={t} dt={dt} {started.where} "
                         f"output path={path} original exception={type(exc).__name__}: {exc}"
                         f"{notes}") from exc
-        if started.slices is not None and slices.due(started.slices, t, previous):
+        if slicing:
             # 这一步越过了下一个取片的目标时刻：每一种切片各写一个 npz。
             # 写不成就停算；是哪一个文件写在异常的附注里，一起写出来。
             try:

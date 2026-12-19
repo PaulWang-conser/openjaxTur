@@ -89,6 +89,9 @@ def build_parser(explicit_only=False):
         help="explicitly turn off the viscous terms (overrides true from JSON)")
     add("--kstep-show", type=int, default=50)
     add("--kstep-save", type=int, default=500)
+    add("--kstep-check", type=int, default=1,
+        help="interval in steps for the fast interior state check "
+             "(JSON key output.kstep_check, default 1; show/save/final steps always check)")
     add("--restart", default=None,
         help="restart from this checkpoint (the current format, or the older single-block format);"
              " when not given, start from the initial field")

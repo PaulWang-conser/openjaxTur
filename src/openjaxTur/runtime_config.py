@@ -112,6 +112,7 @@ _SCHEMA = {
         "dir": ("outpath", "out_dir"),
         "kstep_show": ("int", "kstep_show"),
         "kstep_save": ("int", "kstep_save"),
+        "kstep_check": ("int", "kstep_check"),
         "rolling_plt": ("bool", "rolling_plt"),
     },
     # 切片保存：N_coll 种切片，每种一份块号和区间
