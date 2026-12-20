@@ -1221,7 +1221,8 @@ def sa_mu_t(rho, nu_tilde, mu):
     ``X = rho*ν̃/mu``，``fv1 = X³/(X³+Cv1³)``。``X`` 很大时 ``fv1 -> 1``（充分湍流），
     很小时 ``fv1 -> 0``（近壁，保证 ``mu_t`` 自然趋于 0）。
     """
-    safe_mu = jnp.maximum(mu, 1e-300)
+    # 下限 1e-30：FP32 链里 1e-300 下溢成 0，mu=0 的鬼点会算出 0/0
+    safe_mu = jnp.maximum(mu, 1e-30)
     X = jnp.maximum(rho * nu_tilde, 0.0) / safe_mu
     X3 = X ** 3
     fv1 = X3 / (X3 + SA_CV1 ** 3)
@@ -1256,7 +1257,8 @@ def _sa_terms(nu_tilde, dw, mu, rho, S):
     :func:`sa_implicit_factor` 用的 ``fw`` 与 :func:`sa_source` 里的**同一个**
     （不重复算一遍公式、也不会有两份不一致的拷贝）。
     """
-    safe_mu = jnp.maximum(mu, 1e-300)
+    # 下限 1e-30：FP32 链里 1e-300 下溢成 0（同 dsm_cs2）
+    safe_mu = jnp.maximum(mu, 1e-30)
     safe_dw = jnp.maximum(dw, 1e-30)
     safe_nu = jnp.maximum(nu_tilde, 0.0)
 
@@ -1878,7 +1880,8 @@ def sst_source(rho_k, rho_w, mu, rho, dw, vort, kws, f1, mu_t):
     pk_cap = SST_PK_LIMIT * SST_BETAS * dsafe * om_safe * k
     pk = jnp.minimum(pk_raw, pk_cap)
     # omega 方程的产生项按同一个比例缩放（Pk_lim/Pk_raw）
-    pk_ratio = jnp.where(pk_raw > 0.0, pk / jnp.maximum(pk_raw, 1e-300), 1.0)
+    # 下限 1e-30：FP32 链里 1e-300 下溢成 0，极小的 pk_raw>0 会除出 inf
+    pk_ratio = jnp.where(pk_raw > 0.0, pk / jnp.maximum(pk_raw, 1e-30), 1.0)
     # :147  系数按 f1 切换
     cw = f1 * SST_CW1 + (1.0 - f1) * SST_CW2
     beta = f1 * SST_BETA1 + (1.0 - f1) * SST_BETA2

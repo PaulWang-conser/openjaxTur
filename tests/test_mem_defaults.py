@@ -38,3 +38,16 @@ def test_cd6_derivative_matches_analytic_on_linear_field():
     assert d.dtype == jnp.float32
     inner = np.asarray(d[:, :, 3:-3])
     assert np.allclose(inner, 1.0, atol=1e-6)
+
+
+def test_sa_and_dsm_guards_stay_finite_at_zero_mu_in_float32():
+    # 1e-300 floors underflow to 0 in the FP32 chain and turn zero-mu ghost points into 0/0.
+    from openjaxTur import turbulentModel as tm
+    zeros = jnp.zeros((4, 6, 8), dtype=jnp.float32)
+    mu = zeros
+    rho = jnp.ones_like(zeros)
+    mu_t = tm.sa_mu_t(rho, zeros, mu)
+    assert mu_t.dtype == jnp.float32 and np.all(np.isfinite(np.asarray(mu_t)))
+    # dsm_cs2 with zero strain (MM=0, LM=0) must return cs_min rather than NaN
+    cs2 = tm.dsm_cs2(zeros, zeros, zeros, (zeros,) * 9, 0.01, (1.0, 1.0, 1.0))
+    assert cs2.dtype == jnp.float32 and np.all(np.isfinite(np.asarray(cs2)))
