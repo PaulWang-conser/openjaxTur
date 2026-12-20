@@ -452,6 +452,16 @@ def rk3_q2_pair(cons, lo, dt, du1, du2):
     return twofloat.pair_add((cons, lo), _rk3_inc2(dt, du1, du2))
 
 
+def rk3_q1_pair_hi(cons, lo, dt, du1):
+    """two-float 档第一阶段的高位（中间阶段态只读高位）：与 rk3_q1_pair(...)[0] 逐位相同。"""
+    return twofloat.pair_add((cons, lo), _rk3_inc1(dt, du1))[0]
+
+
+def rk3_q2_pair_hi(cons, lo, dt, du1, du2):
+    """two-float 档第二阶段的高位（中间阶段态只读高位）：与 rk3_q2_pair(...)[0] 逐位相同。"""
+    return twofloat.pair_add((cons, lo), _rk3_inc2(dt, du1, du2))[0]
+
+
 def rk3_q3_pair(cons, lo, dt, du1, du2, du3):
     """two-float 档第三阶段：状态是 (hi, lo) pair，返回新的 (hi, lo)。"""
     return twofloat.pair_add((cons, lo), _rk3_inc3(dt, du1, du2, du3))
