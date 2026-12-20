@@ -1181,7 +1181,7 @@ def turbulence_meta(model):
 
     层流（``laminar``/``dns``）只记模型名，``transport`` 是空列表：没有运输量，也没有
     ``mu_t`` 数组可写。读回时按 ``transport`` 的行名核 ``_tur{块号}`` 的行数，不把一种模型的
-    运输量当成另一种的（SA 的 ρν̃ 和 QKM 的 ρk_sgs 都是 6 行，混了不报错只算错）。
+    运输量当成另一种的（行名和行数必须对得上，混了不报错只算错）。
     """
     from . import turbulentModel
     return {"model": model, "transport": list(turbulentModel.transport_names(model))}

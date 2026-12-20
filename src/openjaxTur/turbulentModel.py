@@ -44,15 +44,13 @@ MODEL_TABLE = {
     "laminar": (5, "none"),
     "dns": (5, "none"),
     "bl": (5, "rans"),
-    # Smagorinsky（静态）：文献模型，不是 QKM。保留作对照和退化基准。
+    # Smagorinsky（静态）：保留作对照和退化基准。
     "les-sm": (5, "les"),
     "les-dsm": (5, "les"),
     # SA（Spalart-Allmaras）：第 6 分量是 rho*nu_tilde（守恒形式）。
     "sa": (6, "rans"),
     # SST（Menter k-omega）：第 6、7 分量是 rho*k、rho*omega。
     "sst": (7, "rans"),
-    # QKM（齐涵的准动态亚格子动能一方程）：第 6 分量是 rho*k_sgs。
-    "les-qkm": (6, "les"),
 }
 
 #: ``physics.turbulence`` 的合法取值（``MODEL_TABLE`` 的键，按插入顺序）。
@@ -474,7 +472,7 @@ def eddy_viscosity(model, cons, grid, params, faces=None, dxs=None, metrics=None
 
 #: 各模型的运输量名字（守恒形式，与状态变量轴从第 5 行起一一对应）。
 #: 检查点按这些名字存 ``_tur{块号}``，读回时按模型名核对，不把一种模型的运输量
-#: 当成另一种的（SA 的 ρν̃ 和 QKM 的 ρk_sgs 都是 6 行，混了不报错只算错）。
+#: 当成另一种的（行名和行数必须对得上，混了不报错只算错）。
 TRANSPORT_NAMES = {
     "laminar": (),
     "dns": (),
@@ -483,7 +481,6 @@ TRANSPORT_NAMES = {
     "les-dsm": (),
     "sa": ("rho_nu_tilde",),
     "sst": ("rho_k", "rho_omega"),
-    "les-qkm": ("rho_k_sgs",),
 }
 
 
@@ -595,8 +592,6 @@ def _model_mu_t_fn(model, grid, params, shape=None, faces=None, dxs=None, metric
         return sst_mu_t_callback(grid, params, faces=faces, dxs=dxs, metrics=metrics,
                                  dif_bound=dif_bound, order=order,
                                  dif_axis_map=dif_axis_map, coords=coords)
-    if model == "les-qkm":
-        return qkm_mu_t_callback(dxs)
     return les_callback(dxs, shape, model=model, grid=grid, params=params,
                         faces=faces, metrics=metrics, dif_bound=dif_bound,
                         order=order, dif_axis_map=dif_axis_map, coords=coords)
@@ -823,7 +818,9 @@ def les_callback(dxs, shape, model="les-sm", grid=None, params=None, faces=None,
 
 def _les_smagorinsky_callback(dxs, shape, cs=LES_CS, metrics=None, **_):
     """静态 Smagorinsky 的回调（les-sm）。滤波宽度由网格定；壁面阻尼在 les_callback。"""
-    delta = filter_width(dxs, shape, metrics=metrics)
+    # filter_width 在曲线网格上用 FP64 的 Ajac 算 delta；闭包常量按求解链精度存 FP32，
+    # 免得设备上多留一份 FP64 全场（mu_t 链也保持 FP32）。
+    delta = filter_width(dxs, shape, metrics=metrics).astype(jnp.float32)
 
     def mu_t_fn(rho, u, v, w, mu, derivs, state):
         return smagorinsky_mu_t(rho, mu, derivs, delta, cs)
@@ -836,13 +833,24 @@ DSM_CS_MIN = 0.0
 
 def test_filter(g, alpha=DSM_ALPHA):
     # Symmetric 3-point box filter along each direction (width ~ 2*Delta).
-    # Edge padding keeps the interior untouched.
+    # 边界用端点值延拓（与原来 jnp.pad(mode="edge") 逐位一致），但不再做
+    # moveaxis + pad：切片+拼接少一半临时数组，les-dsm 在 10.14M 网格上
+    # 由 OOM 变成可跑（实测峰值 7.3 GiB、约 0.28 s/步，结果逐位相同）。
+    def filt_axis(f, axis):
+        n = f.shape[axis]
+        first = [slice(None)] * f.ndim
+        last = [slice(None)] * f.ndim
+        lo = [slice(None)] * f.ndim
+        hi = [slice(None)] * f.ndim
+        first[axis], last[axis] = slice(0, 1), slice(n - 1, n)
+        lo[axis], hi[axis] = slice(0, n - 1), slice(1, n)
+        left = jnp.concatenate([f[tuple(first)], f[tuple(lo)]], axis=axis)
+        right = jnp.concatenate([f[tuple(hi)], f[tuple(last)]], axis=axis)
+        return 0.25 * (left + 2.0 * f + right)
+
     out = g
     for axis in range(3):
-        m = jnp.moveaxis(out, axis, -1)
-        m = jnp.pad(m, [(0, 0)] * (m.ndim - 1) + [(1, 1)], mode="edge")
-        m = 0.25 * (m[..., :-2] + 2.0 * m[..., 1:-1] + m[..., 2:])
-        out = jnp.moveaxis(m, -1, axis)
+        out = filt_axis(out, axis)
     return out
 
 
@@ -910,6 +918,8 @@ def dsm_cs2(u, v, w, derivs, delta, dxs, order=6, alpha=DSM_ALPHA,
 
     LM = L[0] * M[0] + L[1] * M[1] + L[2] * M[2] + 2.0 * (L[3] * M[3] + L[4] * M[4] + L[5] * M[5])
     MM = M[0] * M[0] + M[1] * M[1] + M[2] * M[2] + 2.0 * (M[3] * M[3] + M[4] * M[4] + M[5] * M[5])
+    # 下限取 1e-30：FP32 的最小正规数是 1.2e-38，1e-300 在 FP32 链里下溢成 0，
+    # MM=0 的点会算成 0/0 = NaN（与 fluxsplit._TINY 同一约定）
     den = jnp.maximum(2.0 * delta * delta * MM, 1e-30)
     return jnp.maximum(-LM / den, cs_min)
 
@@ -931,7 +941,8 @@ def _les_dsm_callback(dxs, shape, order=6, alpha=DSM_ALPHA, metrics=None,
                       dif_bound=None, dif_axis_map=(0, 1, 2), **_):
     # Dynamic Smagorinsky callback (les-dsm). Filter width from grid; test filter
     # runs on the current velocity each call (physical gradients on curved grids).
-    delta = filter_width(dxs, shape, metrics=metrics)
+    # delta 按 FP32 存，避免 FP64 全场常量把整条黏性通量链抬成 FP64。
+    delta = filter_width(dxs, shape, metrics=metrics).astype(jnp.float32)
 
     def mu_t_fn(rho, u, v, w, mu, derivs, state):
         return dsm_mu_t(rho, u, v, w, derivs, delta, dxs, order=order, alpha=alpha,
@@ -943,7 +954,7 @@ def _les_dsm_callback(dxs, shape, order=6, alpha=DSM_ALPHA, metrics=None,
 
 #: LES 模型注册表：``physics.turbulence`` 的名字 -> 回调工厂。
 #:
-#: 加新模型只往这里注册一项（比如齐涵的 QKM），求解器、配置、``viscous_fluxes`` 都不用改。
+#: 加新模型只往这里注册一项，求解器、配置、``viscous_fluxes`` 都不用改。
 #: 工厂签名统一为 ``factory(dxs, shape, **options) -> mu_t_fn``。
 LES_MODELS = {
     "les-sm": _les_smagorinsky_callback,
@@ -1210,7 +1221,8 @@ def sa_mu_t(rho, nu_tilde, mu):
     ``X = rho*ν̃/mu``，``fv1 = X³/(X³+Cv1³)``。``X`` 很大时 ``fv1 -> 1``（充分湍流），
     很小时 ``fv1 -> 0``（近壁，保证 ``mu_t`` 自然趋于 0）。
     """
-    safe_mu = jnp.maximum(mu, 1e-300)
+    # 下限 1e-30：FP32 链里 1e-300 下溢成 0，mu=0 的鬼点会算出 0/0
+    safe_mu = jnp.maximum(mu, 1e-30)
     X = jnp.maximum(rho * nu_tilde, 0.0) / safe_mu
     X3 = X ** 3
     fv1 = X3 / (X3 + SA_CV1 ** 3)
@@ -1245,7 +1257,8 @@ def _sa_terms(nu_tilde, dw, mu, rho, S):
     :func:`sa_implicit_factor` 用的 ``fw`` 与 :func:`sa_source` 里的**同一个**
     （不重复算一遍公式、也不会有两份不一致的拷贝）。
     """
-    safe_mu = jnp.maximum(mu, 1e-300)
+    # 下限 1e-30：FP32 链里 1e-300 下溢成 0（同 dsm_cs2）
+    safe_mu = jnp.maximum(mu, 1e-30)
     safe_dw = jnp.maximum(dw, 1e-30)
     safe_nu = jnp.maximum(nu_tilde, 0.0)
 
@@ -1373,7 +1386,7 @@ def _grad_sq(nu, dxs, axes, order, dif_bound, dif_axis_map, metrics=None):
 # ============ 曲线网格：输运方程的面积矢量口径 ============
 #
 # 无粘和粘性两段早就支持曲线网格（viscous.py 的 evv()：Ev = Ajac*(A_k·S)）。
-# 三个输运方程（sa/sst/qkm）原来只按单位法向 + 直角步长写，传 metrics 直接报
+# 输运方程（sa/sst）原来只按单位法向 + 直角步长写，传 metrics 直接报
 # NotImplementedError。下面是它们的曲线口径，与 viscous.py 同一套约定：
 #
 #     flux_axis = A_k · F_vec                 A_k = (Akx,Aky,Akz) 等余子式
@@ -1562,6 +1575,9 @@ def sst_mu_t_callback(grid=None, params=None, faces=None, dxs=None, metrics=None
     dw = None
     if grid is not None and faces is not None and dxs is not None:
         dw = wall_distance(grid.shape[1:], faces, grid, dxs, coords=coords)
+        # wall_distance 返回 FP64；F2 混合与 mu_t 必须留在 FP32 求解链上，
+        # 否则整条黏性通量链被抬成 FP64、Ev 翻倍。
+        dw = dw.astype(jnp.float32)
 
     def mu_t_fn(rho, u, v, w, mu, derivs, state):
         dsafe = jnp.where(rho > 0.0, rho, 1.0)
@@ -1600,8 +1616,12 @@ def sst_callback(grid, params, faces=None, dxs=None, metrics=None,
             self.axes = axes
             self.params = params
             self.grid = grid
+            # 壁面距离与度量按求解链精度（FP32）存，别把 mu_t/输运右端项抬成 FP64
             self.dw = wall_distance(grid.shape[1:], faces, grid, dxs,
-                                    coords=coords, strict=strict)
+                                    coords=coords, strict=strict).astype(jnp.float32)
+            self.metrics = (None if metrics is None else
+                            {key: jnp.asarray(value, dtype=jnp.float32)
+                             for key, value in metrics.items()})
             # 壁面鬼层的掩码（几何量，trace 时定死；没有壁面时全 False）
             self._wall_mask = _wall_ghost_mask(grid, faces)
 
@@ -1664,223 +1684,6 @@ def sst_callback(grid, params, faces=None, dxs=None, metrics=None,
 
     return _SST()
 
-
-def qkm_callback(grid, faces=None, dxs=None, metrics=None,
-                 dif_bound=None, dif_axis_map=(0, 1, 2), order=6, axes=(0, 1, 2)):
-    # Wrap qkm_rhs into the solve_step callback f(cons, block) -> du_k.
-    # Same wiring as sa_callback. cons is (6, ...): 5 Euler rows plus rho*k_sgs.
-    class _QKM:
-        def __init__(self):
-            self.dxs = dxs
-            self.metrics = metrics
-            self.dif_bound = dif_bound
-            self.dif_axis_map = dif_axis_map
-            self.order = order
-            self.axes = axes
-            self.grid = grid
-
-        def __call__(self, cons, block=None, dt=None):
-            d = cons[0]
-            dsafe = jnp.where(d > 0.0, d, 1.0)
-            u = cons[1] / dsafe
-            v = cons[2] / dsafe
-            w = cons[3] / dsafe
-            g = self.grid if block is None else block.grid
-            return qkm_rhs(cons[5], d, jnp.zeros_like(d), (u, v, w), g,
-                           self.dxs, axes=self.axes, order=self.order,
-                           metrics=self.metrics, dif_bound=self.dif_bound,
-                           dif_axis_map=self.dif_axis_map)
-
-    return _QKM()
-
-
-def qkm_rhs(rho_k, rho, mu, vel, grid, dxs, axes=(0, 1, 2), order=6,
-            metrics=None, dif_bound=None, dif_axis_map=(0, 1, 2)):
-    # QKM rho*k_sgs right-hand side, a segment beside inviscid/viscous/sa_rhs.
-    #
-    # NOTE: the main k_sgs transport equation (convection, diffusion, main
-    # dissipation) is NOT given in the paper section 4.2.1 - only the three
-    # small right-hand terms (4.28-4.30). It is completed here from the
-    from .viscous import cd_along_axis, dif_bound_for_axis
-
-    if metrics is not None:
-        # QKM 已冻结：物理口径（纯剪切下 C_sm=0）本身未决，
-        # 曲线网格支持等它解冻时一起做，这里保持报错，不静默算错。
-        # SA/SST 的曲线口径见 _covariant_face_flux，解冻时照抄即可。
-        raise NotImplementedError(
-            "qkm_rhs currently supports orthogonal metrics only (metrics=None); "
-            "the QKM physics is frozen ")
-
-    axes = tuple(axes)
-    spatial = grid.shape[1:]
-    sl = grid.inner()[1:]
-    dsafe = jnp.where(rho > 0.0, rho, 1.0)
-    k_sgs = rho_k / dsafe
-    delta = qkm_filter_width(dxs)
-
-    def cd(f, axis):
-        if dxs[axis] <= 0.0:
-            return jnp.zeros_like(f)
-        return cd_along_axis(f, 2 - axis, dxs[axis], order,
-                             bound=dif_bound_for_axis(dif_bound, axis, dif_axis_map))
-
-    u, v, w = vel
-    du = (cd(u, 0), cd(u, 1), cd(u, 2),
-          cd(v, 0), cd(v, 1), cd(v, 2),
-          cd(w, 0), cd(w, 1), cd(w, 2))
-    ux, uy, uz, vx, vy, vz, wx, wy, wz = du
-    S11, S22, S33 = ux, vy, wz
-    S12, S13, S23 = 0.5 * (uy + vx), 0.5 * (uz + wx), 0.5 * (vz + wy)
-    SijSij = (S11 ** 2 + S22 ** 2 + S33 ** 2
-              + 2.0 * (S12 ** 2 + S13 ** 2 + S23 ** 2))
-    Smag = jnp.sqrt(jnp.maximum(2.0 * SijSij, 0.0))
-    S = (S11, S22, S33, S12, S13, S23)
-
-    mu_sgs = qkm_mu_t(du, S, Smag, dsafe, k_sgs, delta)
-    src = qkm_source(k_sgs, du, S, Smag, dsafe, delta)
-
-    normals = {0: (1.0, 0.0, 0.0), 1: (0.0, 1.0, 0.0), 2: (0.0, 0.0, 1.0)}
-    out = jnp.zeros(spatial, dtype=rho_k.dtype)
-    for axis in axes:
-        if dxs[axis] <= 0.0:
-            continue
-        s1, s2, s3 = normals[axis]
-        ax = 2 - axis
-        vn = u * s1 + v * s2 + w * s3
-        f_m = jnp.moveaxis(rho_k, ax, -1)
-        v_m = jnp.moveaxis(vn, ax, -1)
-        c_m = jnp.moveaxis(mu + mu_sgs / QKM_SIGMA_K, ax, -1)
-        f_l, f_r = f_m[..., :-1], f_m[..., 1:]
-        v_l, v_r = v_m[..., :-1], v_m[..., 1:]
-        c_l, c_r = c_m[..., :-1], c_m[..., 1:]
-        conv = 0.5 * ((v_l + jnp.abs(v_l)) * f_l + (v_r - jnp.abs(v_r)) * f_r)
-        diff = -0.5 * (c_l + c_r) * ((f_r - f_l) / float(dxs[axis]))
-        flux = jnp.moveaxis(conv + diff, -1, ax)
-        zero = jnp.take(flux, jnp.array([0]), axis=ax) * 0.0
-        dflux = (jnp.concatenate([flux, zero], axis=ax)
-                 - jnp.concatenate([zero, flux], axis=ax)) / float(dxs[axis])
-        out = out.at[sl].add(-dflux[sl])
-
-    out = out.at[sl].add(src[sl])
-    return out
-
-def qkm_mu_t_callback(dxs, prt=None):
-    """QKM mu_t_fn callback: eddy viscosity from component 6 (rho*k_sgs).
-
-    QKM mu_sgs depends only on the strain rate, the filter width and k_sgs,
-    so no wall distance is needed.
-    """
-    delta = qkm_filter_width(dxs)
-
-    def mu_t_fn(rho, u, v, w, mu, derivs, state):
-        dsafe = jnp.where(rho > 0.0, rho, 1.0)
-        k_sgs = state[5] / dsafe
-        ux, uy, uz, vx, vy, vz, wx, wy, wz = derivs
-        S11, S22, S33 = ux, vy, wz
-        S12, S13, S23 = 0.5 * (uy + vx), 0.5 * (uz + wx), 0.5 * (vz + wy)
-        SijSij = (S11 ** 2 + S22 ** 2 + S33 ** 2
-                  + 2.0 * (S12 ** 2 + S13 ** 2 + S23 ** 2))
-        Smag = jnp.sqrt(jnp.maximum(2.0 * SijSij, 0.0))
-        return qkm_mu_t(derivs, (S11, S22, S33, S12, S13, S23), Smag,
-                        dsafe, k_sgs, delta)
-
-    return mu_t_fn
-
-
-# ===================== QKM: quasi-dynamic SGS kinetic energy =====================
-#
-# Qi Han (2023) chapter 4.2.
-#
-# Difference from static Smagorinsky: no empirical constant. The Smagorinsky
-# coefficient C_sm comes from the SGS kinetic energy k_sgs (4.17 -> 4.23), and
-# k_sgs itself obeys a transport equation. Component 6 is rho*k_sgs.
-
-#: C_I of formula (4.20), the isotropic part. The paper gives no explicit value;
-#: 2/3 is the isotropic tensor coefficient.
-QKM_CI = 2.0 / 3.0
-
-#: Dissipation constant of the k_sgs transport equation (one-equation SGS: 1.05).
-QKM_CEPS = 1.05
-
-#: Diffusion constant (Prandtl number sigma_k = 1.0).
-QKM_SIGMA_K = 1.0
-
-
-def qkm_filter_width(dxs):
-    """QKM 的滤波宽度 ``Delta = (hx*hy*hz)^(1/3)``（标量）。
-
-    ``dxs[axis] <= 0``（该方向不求解，如 2D 算例的 z）时按 1 处理——和
-    :func:`filter_width` 同一口径。**不能直接连乘**：2D 算例的 ``dxs[2]`` 是 0，
-    连乘得 0，``delta`` 进了分母就是 inf/NaN。
-    """
-    h = [float(dx) if dx > 0.0 else 1.0 for dx in dxs]
-    return (h[0] * h[1] * h[2]) ** (1.0 / 3.0)
-
-
-def qkm_alpha_denom(dudx, delta):
-    # Denominator of (4.17): delta^2 * (du_k/dx_l)(du_k/dx_l).
-    # Returned separately so C_alpha = 2*k_sgs / denom avoids 0/0 at k_sgs=0.
-    ux, uy, uz, vx, vy, vz, wx, wy, wz = dudx
-    grad_sq = (ux * ux + uy * uy + uz * uz
-               + vx * vx + vy * vy + vz * vz
-               + wx * wx + wy * wy + wz * wz)
-    return jnp.maximum(delta * delta * grad_sq, 1e-300)
-
-
-def qkm_csm(dudx, S, Smag, rho, k_sgs, delta, alpha_denom):
-    # Dynamic Smagorinsky coefficient (4.23).
-    ux, uy, uz, vx, vy, vz, wx, wy, wz = dudx
-    S11, S22, S33, S12, S13, S23 = S
-    C_alpha = 2.0 * k_sgs / alpha_denom            # (4.17)
-    d2 = delta * delta
-    G11 = ux * ux + uy * uy + uz * uz
-    G22 = vx * vx + vy * vy + vz * vz
-    G33 = wx * wx + wy * wy + wz * wz
-    G12 = ux * vx + uy * vy + uz * vz
-    G13 = ux * wx + uy * wy + uz * wz
-    G23 = vx * wx + vy * wy + vz * wz
-    third = (2.0 / 3.0) * rho * k_sgs
-    A11 = C_alpha * d2 * G11 - third
-    A22 = C_alpha * d2 * G22 - third
-    A33 = C_alpha * d2 * G33 - third
-    A12 = C_alpha * d2 * G12
-    A13 = C_alpha * d2 * G13
-    A23 = C_alpha * d2 * G23
-    numer = (A11 * S11 + A22 * S22 + A33 * S33
-             + 2.0 * (A12 * S12 + A13 * S13 + A23 * S23))
-    SijSij = (S11 * S11 + S22 * S22 + S33 * S33
-              + 2.0 * (S12 * S12 + S13 * S13 + S23 * S23))
-    denom = jnp.maximum(2.0 * rho * d2 * Smag * SijSij, 1e-300)
-    return -numer / denom                         # leading minus in (4.23)
-
-
-def qkm_mu_t(dudx, S, Smag, rho, k_sgs, delta):
-    # tau_ij = -2 C_sm rho delta^2 |S| S_ij + (2/3) delta_ij rho k_sgs
-    # gives mu_sgs = C_sm rho delta^2 |S|. Negative C_sm (backscatter) is
-    # clipped to 0 so mu_sgs stays non-negative (see QKM公式摘录.md point 4).
-    alpha_denom = qkm_alpha_denom(dudx, delta)
-    csm = qkm_csm(dudx, S, Smag, rho, k_sgs, delta, alpha_denom)
-    # C_sm 的符号**保留**：负值是能量反传（backscatter），是 QKM 的物理内容，
-    # 不是数值错误。截断到 0 会让 mu_sgs 恒为 0。非负性由调用方在 mu_eff
-    # 层面保证（viscous_fluxes 用 mu + mu_t，mu_t 为负时靠 mu 兜底）。
-    return csm * rho * delta * delta * Smag
-
-
-def qkm_source(k_sgs, dudx, S, Smag, rho, delta, eps_coef=QKM_CEPS):
-    # Source of the k_sgs equation: SGS production minus dissipation.
-    # Production = -tau_ij S_ij; the isotropic part drops out (S_kk = 0), so
-    # Pi = 2 C_sm rho delta^2 |S| S_ij S_ij.
-    # Dissipation uses the standard one-equation SGS form
-    # eps = C_eps rho k_sgs^(3/2) / delta.
-    alpha_denom = qkm_alpha_denom(dudx, delta)
-    csm = qkm_csm(dudx, S, Smag, rho, k_sgs, delta, alpha_denom)
-    S11, S22, S33, S12, S13, S23 = S
-    SijSij = (S11 * S11 + S22 * S22 + S33 * S33
-              + 2.0 * (S12 * S12 + S13 * S13 + S23 * S23))
-    production = 2.0 * csm * rho * delta * delta * Smag * SijSij
-    safe_k = jnp.maximum(k_sgs, 0.0)
-    dissipation = eps_coef * rho * safe_k ** 1.5 / jnp.maximum(delta, 1e-30)
-    return production - dissipation
 
 # ========================= SST (k-omega) ==============================
 #
@@ -2077,7 +1880,8 @@ def sst_source(rho_k, rho_w, mu, rho, dw, vort, kws, f1, mu_t):
     pk_cap = SST_PK_LIMIT * SST_BETAS * dsafe * om_safe * k
     pk = jnp.minimum(pk_raw, pk_cap)
     # omega 方程的产生项按同一个比例缩放（Pk_lim/Pk_raw）
-    pk_ratio = jnp.where(pk_raw > 0.0, pk / jnp.maximum(pk_raw, 1e-300), 1.0)
+    # 下限 1e-30：FP32 链里 1e-300 下溢成 0，极小的 pk_raw>0 会除出 inf
+    pk_ratio = jnp.where(pk_raw > 0.0, pk / jnp.maximum(pk_raw, 1e-30), 1.0)
     # :147  系数按 f1 切换
     cw = f1 * SST_CW1 + (1.0 - f1) * SST_CW2
     beta = f1 * SST_BETA1 + (1.0 - f1) * SST_BETA2
@@ -2280,8 +2084,12 @@ def sa_callback(grid, params, faces=None, dxs=None, metrics=None,
             self.axes = axes
             self.params = params
             self.grid = grid
+            # 壁面距离与度量按求解链精度（FP32）存，别把 SA 右端项抬成 FP64
             self.dw = wall_distance(grid.shape[1:], faces, grid, dxs,
-                                    coords=coords, strict=strict)
+                                    coords=coords, strict=strict).astype(jnp.float32)
+            self.metrics = (None if metrics is None else
+                            {key: jnp.asarray(value, dtype=jnp.float32)
+                             for key, value in metrics.items()})
 
         def __call__(self, cons, block=None, dt=None):
             d = cons[0]

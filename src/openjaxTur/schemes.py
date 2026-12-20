@@ -458,6 +458,9 @@ def make_flux_rhs(face_P, face_M, p_template, m_template, m_boundary="m"):
 # 否则 FP32 下 stable=True 经翻转包装传回原函数会 TypeError（终审 P1）
 _nnd2_face_P_kw = lambda g, **_: _nnd2_face_P(g)  # noqa: E731
 _nnd2_face_M = _face_M_from_P(_nnd2_face_P_kw)
+# MUSCL3 同理：make_flux_rhs 在 FP32 下会传 stable=True，裸函数不收会 TypeError
+_muscl3_face_P_kw = lambda g, **_: _muscl3_face_P(g)  # noqa: E731
+_muscl3_face_M_kw = lambda g, **_: _muscl3_face_M(g)  # noqa: E731
 _weno5_face_M = _face_M_from_P(_weno5_face_P)
 _weno7_face_M = _face_M_from_P(_weno7_face_P)
 
@@ -531,7 +534,7 @@ SOLVE_SCHEMES = {
                           _nnd2_face_M, (-2, 2), (-2, 2)),
     # MUSCL3 是三阶格式（模板实际用到 off -1..1 / 0..2），边界带声明用 (-2, 2)，
     # 带内公式按 NND2 同一档取。
-    "MUSCL3": make_flux_rhs(_muscl3_face_P, _muscl3_face_M, (-2, 2), (-2, 2)),
+    "MUSCL3": make_flux_rhs(_muscl3_face_P_kw, _muscl3_face_M_kw, (-2, 2), (-2, 2)),
     "WENO5": make_flux_rhs(_weno5_face_P, _weno5_face_M, (-2, 2), (-2, 2)),
     "WENO7": make_flux_rhs(_weno7_face_P, _weno7_face_M, *_WENO7_TEMPLATES),
     "MPWENO5": make_flux_rhs(_mpweno5_face_P, _mpweno5_face_M, (-2, 2), (-2, 2)),

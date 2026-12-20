@@ -70,6 +70,10 @@ MIN_FACE_VERTICES = 7       # 物理面、块内周期面所在的轴：度量�
 MIN_DONOR_VERTICES = 5      # 普通切口的供体在法向
 MAX_VERTICES = 2**31 - 1    # 旁记里全局顶点数的上限：CGNS 的下标范围是 32 位整数
 CD_ORDER = {"CD6": 6, "CD8": 8}           # viscous derivative order; runtime_config.VIS_ORDERS lists names
+# 无粘 RHS 与粘性通量是否融成一个 jit（rhs_flux_kernel）。默认关闭：实测（10.14M 单块、WENO7+CD6、
+# two-float）融合内核的临时量比分开两段高，显存峰值 8440 -> 7637 MiB（-9.5%），14.59M 四块在默认
+# BFC 下从 OOM 变为可跑；数值逐位一致、每步耗时相同。打开时改回 True。
+_FUSED_RHS = False
 
 
 @dataclass(frozen=True)
@@ -1669,7 +1673,7 @@ class BlockKernels:
         self.multi_device = any(device is not None for device in self.devices)
         self.vis_order = vis_order
         # 湍流涡黏回调（turbulentModel.bl_callback）与湍流 Prandtl 数；None 是纯层流。
-        # ``mu_t_fn`` 可以是**单个**回调（几何只和网格有关、可跨块共用：SA/QKM/LES 的回调
+        # ``mu_t_fn`` 可以是**单个**回调（几何只和网格有关、可跨块共用：SA/LES 的回调
         # 就是这样），也可以是**逐块**的列表（CGNS 多块：BL/SST 的回调带壁面距离和度量，
         # 每块的几何不同，必须各造一份）。列表时长度必须与块数一致，按顺序配对。
         # 原来只收单个，多块 BL/SST 会把第 0 块的几何套到所有块上。
@@ -1702,11 +1706,12 @@ class BlockKernels:
         self.flux = ([flux_kernel(block, vis_order, built, mu_t_fn=fn, prt=prt)
                       for block, fn in zip(built.blocks, self.mu_t_fns)]
                      if vis_order is not None else [])
-        # 融合版：同一阶段状态同时算无粘右端项和粘性通量（viscous 开着时才有）
+        # 融合版：同一阶段状态同时算无粘右端项和粘性通量（viscous 开着时才有）。
+        # 默认关闭（见 _FUSED_RHS）：None 时 solve_step 走已有的 rhs + flux 分开路径
         self.rhs_flux = ([rhs_flux_kernel(block, built, vis_order, flux_scale, scheme, theta,
                                           mu_t_fn=fn, prt=prt)
                           for block, fn in zip(built.blocks, self.mu_t_fns)]
-                         if vis_order is not None else None)
+                         if vis_order is not None and _FUSED_RHS else None)
         self.divergence = ([divergence_kernel(block, vis_order, built) for block in built.blocks]
                            if vis_order is not None else [])
         # 正式推进（solve_step 的 lean=True）：散度并上无粘右端项，黏性分项不落地
@@ -1766,13 +1771,16 @@ def _pad_block_transport(grid, stream, params, coords=None):
 
     内置网格的同类逻辑在 ``cases._pad_transport``，两处口径必须一致（同一份手册
     描述）：SA 的 ρν̃ = ρ*(5*mu)、SST 的 ρk = ρ*(10*Kt_Inf)、ρω = ρ*Wt_Inf、
-    QKM 的 ρk_sgs = 0。运输行只写内区，鬼层留 0。
+    运输行只写内区，鬼层留 0。
     """
     # grid.inner() 带变量轴（全部分量），stream 只有 5 个分量，所以只写前 5 行。
     # 直接 set(stream.reshape(5,1,1,1)) 在 nvars>5 时会广播失败：
     # "Incompatible types for broadcasting: float64[5,1,1,1] vs float64[6,4,5,6]"。
     inner5 = (slice(0, 5),) + grid.inner()[1:]
-    initial = grid.alloc().at[inner5].set(stream.reshape(5, 1, 1, 1))
+    # 初场按 FP32 分配：x64 开着时 grid.alloc() 缺省给 float64，整块 5 行就是一份 FP64 全场
+    # （10.14M 点 540 MiB）常驻在设备上，而推进一开始就把它舍到 FP32（runner._put_state）。
+    # 先舍到 FP32 与原来"float64 建好再舍"逐位相同（舍入逐元素），显存省一半。
+    initial = grid.alloc(dtype=jnp.float32).at[inner5].set(stream.reshape(5, 1, 1, 1))
     if grid.nvars <= 5:
         return initial
     from . import turbulentModel
@@ -1797,8 +1805,6 @@ def _pad_block_transport(grid, stream, params, coords=None):
     if model == "sst":
         # 与 cases._pad_transport 同口径：k = 1.5*Tu^2，omega 用同一个 k 反推。
         rows.append(row(rho * turbulentModel.sst_initial_k_field()))
-    elif model == "les-qkm":
-        rows.append(row(0.0))
     else:
         rows.append(row(rho * turbulentModel.sa_freestream_nu_tilde(
             params, ratio=turbulentModel.sa_initial_ratio())))
@@ -1827,7 +1833,7 @@ def _zone_model(zone):
 
 
 def _zone_nvars(zone):
-    """该 zone 的守恒量个数（层流 5，SA 6，SST 7，QKM 6）。"""
+    """该 zone 的守恒量个数（层流 5，SA 6，SST 7）。"""
     model = _zone_model(zone)
     if not model:
         return NVARS
@@ -2541,7 +2547,7 @@ def solve_step(kernels: BlockKernels, cons: dict, dt, order=None,
             # 5 rows; widen to the full variable axis (zeros for the transport rows)
             # and let the model own those rows.
             #
-            # A model may own more than one row: SA/QKM return one field, SST returns
+            # A model may own more than one row: SA returns one field, SST returns
             # (du_k, du_omega). The callback returns a tuple (or a single field for
             # one transport variable); rows are written starting at index 5.
             for number, fn in enumerate(kernels.tur_rhs):
