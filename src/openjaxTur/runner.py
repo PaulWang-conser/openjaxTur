@@ -145,8 +145,6 @@ def _mu_t_for_blocks(args, built, order):
                     dif_bound=block.execution.band, order=order,
                     dif_axis_map=block.dif_axis_map,
                     coords=getattr(block, "coords", None)))
-            elif model == "les-qkm":
-                out.append(turbulentModel.qkm_mu_t_callback(dxs, prt))
             else:
                 out.append(turbulentModel.les_callback(
                     dxs, tuple(block.grid.shape[1:]), model=model, grid=block.grid,
@@ -160,7 +158,7 @@ def _mu_t_for_blocks(args, built, order):
 def _tur_rhs_for_cgns(args, built, order):
     # CGNS multi-block: one transport-RHS callback per block (geometry differs).
     model = getattr(args, "turbulence", "laminar") or "laminar"
-    if model not in ("sa", "sst", "les-qkm") or order is None:
+    if model not in ("sa", "sst") or order is None:
         return None
     params = physical_params(args)
     out = []
@@ -174,8 +172,6 @@ def _tur_rhs_for_cgns(args, built, order):
                 out.append(turbulentModel.sa_callback(block.grid, params, **common))
             elif model == "sst":
                 out.append(turbulentModel.sst_callback(block.grid, params, **common))
-            else:
-                out.append(turbulentModel.qkm_callback(block.grid, **common))
     return out
 
 
@@ -375,6 +371,10 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
     # 状态一律按 FP32 存（两种模式都是）；two-float 另带一份 lo（pair 的低位）
     cons = {block.name: multiblock._put_state(cons[block.name], block.device)
             for block in started.blocks}
+    # block.cons0 只在续算时当重建底版用；推进一开始就会被整步 jit 捐掉（单块）或被
+    # 新状态换掉（多块），这里转成主机副本，设备上不再留一份重复的初场。
+    started = replace(started, blocks=tuple(
+        replace(block, cons0=np.asarray(block.cons0)) for block in started.blocks))
     lo = None
     if paired:
         lo = {name: jnp.zeros_like(q) for name, q in cons.items()}
@@ -412,7 +412,7 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
     _report_cfl(cons, started.blocks, started.params, args.dt)
     compile_started = time.time()
     _warm_up(started.step_once, cons, args.dt, args, t, started.where, inlet=started.inlet,
-             lo=lo, blocks=started.blocks)
+             lo=lo, blocks=started.blocks, aot=started.aot_compile)
     # 所有编译都在预热那一步完成（见 _warm_up）：它花的时间就是编译耗时，打出来
     print(f"compile-time={time.time() - compile_started:.2f}s")
     return replace(started, cons=cons, t=t, step=step, lo=lo,
@@ -464,12 +464,15 @@ def _scheme_text(args) -> str:
     return text
 
 
-def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=None):
-    """进循环以前先用起点状态空走一步、结果丢掉：所有编译都在这一步完成，编译出的错和第一步
-    跑出来的错分得开。起点各拷一份再交出去：单块的整步 jit 会把输入的缓冲捐掉。两边都在续算、
-    报 CFL 以后从实际起点预热。数字滤波的运行把入口的状态原样传给
-    step_once（整步的 jit 不捐它，推进返回新的一份，原来那份不动），返回的新状态丢掉：预热
-    不能推进真实的状态。``comp`` 是「FP32 状态 + 补偿阶段更新」的补偿项，同样各拷一份。"""
+def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=None, aot=None):
+    """进循环以前完成编译，编译出的错和第一步跑出来的错分得开。
+
+    单块（``aot`` 给了）：整步 jit 用 ``lower().compile()`` 只编译、不执行，起点状态
+    原样不动、不复制。原先靠“各拷一份再空走一步”预热，那份副本在 10.14M 单块上多占
+    约 730 MiB 峰值（预热时的拷贝 + 整步 jit 的临时量同时在场）；AOT 不占这份副本。
+    多块：逐段调度不捐输入缓冲，直接把真实状态传进去空走一步即可，同样不复制。
+    数字滤波的入口状态原样传进 ``step_once``（不捐），返回的新状态丢掉。
+    ``blocks is None`` 是旧调用口径（库/测试），照旧各拷一份。"""
     def copy(value, block):
         device = None if block is None else getattr(block, "device", None)
         if device is not None:
@@ -480,10 +483,13 @@ def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=No
         return jnp.array(value, copy=True)
 
     try:
+        if aot is not None:
+            aot(cons, lo, dt, inlet)
+            return
         if blocks is None:
             fresh = {name: jnp.array(q) for name, q in cons.items()}
         else:
-            fresh = {block.name: copy(cons[block.name], block) for block in blocks}
+            fresh = {block.name: cons[block.name] for block in blocks}
         if lo is None:
             if inlet is None:
                 step_once(fresh, dt)
@@ -493,7 +499,7 @@ def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=No
             if blocks is None:
                 fresh_lo = {name: jnp.array(c) for name, c in lo.items()}
             else:
-                fresh_lo = {block.name: copy(lo[block.name], block) for block in blocks}
+                fresh_lo = {block.name: lo[block.name] for block in blocks}
             if inlet is None:
                 step_once(fresh, fresh_lo, dt)
             else:
@@ -629,11 +635,13 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         print(REF_T_WARNING)
 
     prepared_step_once = None
+    aot_compile = None
     if one_block:
         [block] = built.blocks
         stepper = multiblock.whole_step(kernels)
-        # 起点拷一份自己的：推进时整步的 jit 会把起点的缓冲捐出去，装配里存的那一份不能动它
-        cons0 = {block.name: jnp.array(block.cons0)}
+        # 起点直接用装配里的 cons0：整步 jit 会捐掉它，block.cons0 随后在 start() 里
+        # 转成主机副本（只为续算保留），设备上不再留第二份初场。
+        cons0 = {block.name: block.cons0}
         if config.mode() == config.MODE_TWO_FLOAT:
             step_once = _pair_single(stepper, block.name,
                                             digital=block.execution.digital is not None)
@@ -644,6 +652,18 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
             def step_once(q, dt, inlet):
                 field, new_inlet, cold = stepper(q[block.name], dt, inlet)
                 return {block.name: field}, new_inlet, cold
+        # 预热只编译、不执行：整步 jit 会捐掉输入缓冲，原先靠“拷一份起点再空走一步”预热，
+        # 那份副本在 10.14M 单块上让峰值多出约 730 MiB。AOT 编译不复制状态、不产生临时量。
+        def aot_compile(cons, lo, dt, inlet):
+            shape = lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype)
+            shapes = [shape(cons[block.name])]
+            if config.mode() == config.MODE_TWO_FLOAT:
+                shapes.append(shape(lo[block.name]))
+            shapes.append(dt)
+            if inlet is not None:
+                shapes.append(jax.tree_util.tree_map(
+                    lambda v: shape(v) if hasattr(v, "shape") else v, inlet))
+            stepper.lower(*shapes).compile()
     else:
         cons0 = {block.name: block.cons0 for block in built.blocks}
         if config.mode() == config.MODE_TWO_FLOAT:
@@ -675,4 +695,4 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         mesh_identity=io.mesh_identity(setup.topology.zones),
         effective_viscous=bool(args.viscous), where=f"blocks={len(built.blocks)}",
         digital=kernels.digital, mu_t_fn=kernels.mu_t_fns,
-        effective_vis_order=vis_order or 6)
+        effective_vis_order=vis_order or 6, aot_compile=aot_compile)

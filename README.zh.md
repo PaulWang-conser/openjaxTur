@@ -11,7 +11,7 @@
 - **多块 CGNS 网格**：支持单 zone 或多 zone，zone 之间 1 对 1 接口在每个 RK 阶段同步交换鬼胞，支持块内周期轴，曲线坐标度量由网格坐标自动计算。
 - **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按拓扑邻接与负载均衡自动分到可见设备，每块的状态和核函数都留在自己的设备上。
 - **格式丰富**：无粘 `UP7`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
-- **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`、`les-qkm`。
+- **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`。
 - **湍流入口**：数字滤波入口（配合目标剖面），以及定常入口剖面、等温壁、远场与出口边界。
 - **固定 FP32 求解链上的精度**：两种状态表示，`two-float`（默认，hi/lo pair）与 `fp32-exact-coeff`。
 - **完整 I/O**：检查点（NPZ）、续算、时间平均、切片采集、滚动 Tecplot 输出。
@@ -76,7 +76,8 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 - 启动信息会打印 `device-map=Zone1->gpu:0, ...`、`device-load=gpu:0=50.0%, ...` 和 `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`。
 - 启动 Python 前可用 `CUDA_VISIBLE_DEVICES` 控制设备，或在 `input.json` 的可选 `parallel` 组里指定：`parallel.gpus` 是可用可见设备下标（缺省为全部可见设备），`parallel.assign` 是 `"auto"`（缺省）、按 zone 顺序的设备下标列表（如 `[0, 0, 1, 1]`）或块名到设备下标的对象（如 `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`）；手动给的下标必须落在 `parallel.gpus` 里（给了这个键时）。单块网格给 `parallel.*` 会报错、固定在一张设备上；只用一张设备或 `parallel` 只选一张卡时仍走单 jit 交换路径。
 - 每个块必须能放进一张 GPU：单 zone 内部不做区域分解。
-- 建议设置 `XLA_PYTHON_CLIENT_PREALLOCATE=false`，让每张可见 GPU 按需分配显存，而不是启动时预先占用一大块。
+- 显存环境变量默认值：导入本包时会设 `XLA_PYTHON_CLIENT_PREALLOCATE=false`（按需分配，不启动就预占一大块）和 `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`（BFC 池上限由可用显存的 75% 提到 95%），你自己已设了就不覆盖；两者一起设是因为只提高 FRACTION 而保留预分配时，JAX 启动会按 95% 一次性预留（12 GiB 卡上申请 11.34 GiB 直接失败）。要改就自己设任一变量；设了新名 `XLA_CLIENT_MEM_FRACTION` 时不再写旧名（两个同时出现 jaxlib 会报错）。
+- 显存说明：初场 `cons0` 按 FP32 分配（x64 只为可选的 FP64 几何与诊断开着），预热用 `lower().compile()` 只编译整步 jit、不再拷一份状态空走一步，所以设备上不会多留一份 FP64 初场或预热的 `cons`/`lo` 副本。无粘右端项与粘性通量默认是两个分开的 jit（见 `multiblock._FUSED_RHS`）：融合内核实测峰值更高（10.14M 点 8440 → 7637 MiB），数值与每步耗时相同。湍流模型回调里的场（mu_t、delta、metrics、壁面距离）都按 FP32 存，避免粘性通量链被抬成 FP64；`test_filter` 改用切片+拼接代替 `moveaxis + pad`，减少临时数组。
 - 连续推进时多卡结果与相同网格和配置的单设备运行逐位一致；从检查点续算的结果在舍入误差内一致。
 
 ## 配置参考
@@ -275,6 +276,8 @@ V1.0 整套代码开发耗时约一个月，借助 AI 编程代理完成。整�
 - [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine)：感谢好友。
 
 感谢 [ouyangjiahong26](https://github.com/ouyangjiahong26)：Linux / JAX 兼容性修复和第一版块级多 GPU 运行时（PR #5、#6）。
+
+感谢 [zhanghongfeix](https://github.com/zhanghongfeix)：多 GPU 交换融合、冗余边界交换跳过和设备隔离优化（PR #11）。
 
 ## 许可
 

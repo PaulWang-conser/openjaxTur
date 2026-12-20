@@ -23,13 +23,13 @@
     `execution`、`cons0` 等。
   - `Exchange`（`multiblock.py:512`）与 `exchange()`（`multiblock.py:1517`）：接口鬼胞
     交换表，`slots`/`sources` 是 (3, N) 下标；守恒量、`Ev`、θ 共用。
-  - `BlockKernels`（`multiblock.py:1600`）：按块编译的 `prepare`、`rhs`、`flux`、`rhs_flux`、
-    `divergence_sum`、`q1d/q2d/q3d`，以及跨全部块的 `swap`、`swap_ev`、`sync`、`theta_nodes`
-    （`_plain_kernels` 里的 `mover`，`multiblock.py:2118`）。
+  - `BlockKernels`（`multiblock.py:1600`）：按块编译的 `prepare`、`rhs`、`flux`、`rhs_flux`
+    （默认关闭，`_FUSED_RHS = False`）、`divergence_sum`、`q1d/q2d/q3d`，以及跨全部块的
+    `swap`、`swap_ev`、`sync`、`theta_nodes`（`_plain_kernels` 里的 `mover`，`multiblock.py:2118`）。
   - `solve_step()`（`multiblock.py:2353`）：宿主端逐阶段调度：各块 prepare → 全块交换
-    守恒量鬼胞 → 各块无粘 RHS / 粘性通量（`rhs_flux`） → 全块交换 Ev → 各块散度并累加 →
-    湍流/源项 → RK 组合。多块正式推进走这条宿主端路径（`lean=True`，第 2 步起开启
-    `prepared_input=True` 省去首阶段幂等的跨块守恒量交换）。
+    守恒量鬼胞 → 各块无粘 RHS / 粘性通量（默认走分开的 `rhs` + `flux`） → 全块交换 Ev →
+    各块散度并累加 → 湍流/源项 → RK 组合。多块正式推进走这条宿主端路径（`lean=True`，
+    第 2 步起开启 `prepared_input=True` 省去首阶段幂等的跨块守恒量交换）。
   - `whole_step()`（`multiblock.py:2592`）：只有单块（无接口）时把整个 `solve_step`
     编成一个 jit。
   - `_device_metrics()` / `_device_area()`（`multiblock.py:1871` / `1890`）：
@@ -235,7 +235,7 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
 | `src/openjaxTur/multiblock.py:512` / `1517` | `Exchange` / `exchange()` |
 | `src/openjaxTur/multiblock.py:1600` / `2353` / `2592` | `BlockKernels` / `solve_step` / `whole_step` |
 | `src/openjaxTur/multiblock.py:1871` / `1890` | `_device_metrics` / `_device_area` |
-| `src/openjaxTur/multiblock.py:1953` | `rhs_flux_kernel`（无粘 RHS + 粘性通量融合） |
+| `src/openjaxTur/multiblock.py:1953` | `rhs_flux_kernel`（无粘 RHS + 粘性通量融合；默认关闭，`_FUSED_RHS`） |
 | `src/openjaxTur/multiblock.py:2118` | `mover`（守恒量 / Ev / θ / 同步交换） |
 | `src/openjaxTur/runner.py:447` / `535` | `_device_line` / `_start_multi` |
 | `src/openjaxTur/runner.py:235` | `_pair_multi`（two-float 多块步进） |
@@ -261,7 +261,7 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
   湍流回调与存盘 `checkpoint_fields` / `invalid_point` 全部直接落在各块所属设备上；当 `parallel.gpus`
   不含设备 0（如 `[1]` 或 `[1, 2]`）时，设备 0 上不产生任何求解数组。`_put_state` 对已在目标设备上的
   FP32 `jax.Array` 直接快速返回。
-- 调度：粘性打开时每块每阶段的 `rhs`（`inviscid_rhs`）和 `flux`（`viscous_fluxes`）融成一个 jit（`rhs_flux_kernel`，`BlockKernels.rhs_flux`），同一阶段状态和度量/面积只取一遍；调度次数 4 设备 210→162→150、单设备 100→92→80（每次 −12），结果与分开调用逐位一致。
+- 调度：粘性打开时每块每阶段的 `rhs`（`inviscid_rhs`）和 `flux`（`viscous_fluxes`）曾融成一个 jit（`rhs_flux_kernel`，`BlockKernels.rhs_flux`），同一阶段状态和度量/面积只取一遍；调度次数 4 设备 210→162→150、单设备 100→92→80（每次 −12），结果与分开调用逐位一致。**现在默认关闭**（`multiblock._FUSED_RHS = False`）：融合内核的临时量比分开两段高，10.14M 点单块显存峰值 8440 → 7637 MiB（−9.5%），14.59M 四块在默认 BFC 下从 OOM 变为可跑；数值逐位一致、每步耗时相同。需要时把 `_FUSED_RHS` 改回 True 即可恢复。
 - 交换与推进优化：`mover` 多设备路径将每张源卡的跨卡切片按 `(源卡, 目标卡)` 合并成一次连续 `jax.device_put`，
   并将目标卡上的卡内交换与跨卡 scatter 融合为单个 `apply_jit`；一次性临时场（12 平面粘性通量 `Ev` 与
   混合格式 `θ`）启用 `donate_argnums` 原地复用接收块缓冲区。多块无回调运行自第 2 步起启用

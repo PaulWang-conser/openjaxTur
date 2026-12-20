@@ -11,7 +11,7 @@ English | [中文](README.zh.md)
 - **Multi-block CGNS meshes**: one or several zones, 1-to-1 interfaces with synchronous ghost-cell exchange every RK stage, in-block periodic axes, and curvilinear metrics computed from the mesh coordinates.
 - **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage. On machines with several GPUs, blocks are assigned across the visible devices (keeping neighbours together and balancing load) and each block keeps its state and kernels on its own device.
 - **Broad scheme set**: inviscid `UP7`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
-- **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`, `les-qkm`.
+- **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`.
 - **Turbulent inflow**: digital-filter inflow with a target profile, plus steady inflow profiles, isothermal walls, far-field and outflow boundaries.
 - **Accuracy on a fixed FP32 chain**: two state representations, `two-float` (default, hi/lo pair) and `fp32-exact-coeff`.
 - **Complete I/O**: checkpoints (NPZ), restart, time averages, slice collection, rolling Tecplot output.
@@ -76,7 +76,8 @@ For a multi-block mesh with more than one visible device, blocks are spread over
 - The startup banner prints `device-map=Zone1->gpu:0, ...`, `device-load=gpu:0=50.0%, ...` and `parallel=assign=auto gpus=[0, 1] cut-interfaces=1 cut-points=...`.
 - Control the devices with `CUDA_VISIBLE_DEVICES` before starting Python, or with the optional `parallel` group of `input.json`: `parallel.gpus` lists the visible-device indices to use (default: all visible devices) and `parallel.assign` is `"auto"` (default), a list of device indices in zone order such as `[0, 0, 1, 1]`, or an object mapping zone names to indices such as `{"Zone1": 0, "Zone2": 0, "Zone3": 1, "Zone4": 1}`. Manual indices must be listed in `parallel.gpus` when that key is given. A single-zone mesh rejects `parallel.*` and runs on one device; a single device, or one device chosen through `parallel`, keeps the single-jit exchange path.
 - Each block must fit on one GPU: there is no domain decomposition inside a single zone.
-- `XLA_PYTHON_CLIENT_PREALLOCATE=false` is recommended so each visible GPU allocates memory on demand instead of reserving a large fraction up front.
+- Memory env defaults: importing the package sets `XLA_PYTHON_CLIENT_PREALLOCATE=false` (allocate on demand instead of reserving a block up front) and `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95` (raise the BFC pool cap from 75% to 95% of free HBM) unless you already set them; the preallocation default is set together with the fraction because raising the fraction alone makes JAX reserve 95% of the GPU at startup. Set either variable yourself to override (if you set `XLA_CLIENT_MEM_FRACTION`, the deprecated `XLA_PYTHON_CLIENT_MEM_FRACTION` is not filled in, since jaxlib rejects both together).
+- Memory notes: the initial field `cons0` is allocated in FP32 (x64 stays on only for optional FP64 geometry and diagnostics), and the warm-up compiles the whole-step jit with `lower().compile()` instead of running a copied state through it, so neither a FP64 initial field nor a warm-up copy of `cons`/`lo` is held on the device. The inviscid RHS and viscous flux are two separate jits by default (see `multiblock._FUSED_RHS`): the fused kernel was measured to raise peak memory (8440 -> 7637 MiB at 10.14M cells) with identical results and step time. Turbulence-model callbacks keep their fields in FP32 (mu_t, delta, metrics, wall distance), so the viscous flux chain is not promoted to FP64, and `test_filter` is written with slices instead of `moveaxis + pad` to cut temporaries.
 - Results are bitwise identical to a single-device run of the same mesh and settings for continuous stepping; a run restarted from a checkpoint matches to round-off.
 
 ## Configuration reference
@@ -281,6 +282,8 @@ Thanks to GPT, TRAE, GLM and DeepSeek for the AI coding assistance used to build
 - [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine) — thanks, my friend.
 
 Thanks to [ouyangjiahong26](https://github.com/ouyangjiahong26) for the Linux / JAX compatibility fixes and the first block-level multi-GPU runtime (PRs #5 and #6).
+
+Thanks to [zhanghongfeix](https://github.com/zhanghongfeix) for the multi-GPU exchange fusion, redundant boundary-swap removal and device-0 isolation improvements (PR #11).
 
 ## License
 

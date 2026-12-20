@@ -62,6 +62,7 @@ class StartedRun:
     effective_vis_order: int = 6       # 粘性导数的阶数（存盘时算 mu_t 用）
     restart_turbulence: dict = None    # 续算读回的湍流字段：mu_t/transport/model/recorded
     prepared_step_once: Any = None     # 多块第 2 步起省掉首阶段冗余跨卡交换的步进函数
+    aot_compile: Any = None            # 单块：只编译整步 jit、不执行的预热函数（不复制状态）
 
 
 def temperature_violation(count, first_flat, nj, nk):

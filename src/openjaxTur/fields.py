@@ -42,8 +42,8 @@ class Grid:
         # 缺省 5，所以不加湍流时形状与以前逐位相同。
         self.nvars = int(nvars)
         # 湍流模型名（``turbulentModel.MODEL_TABLE`` 的键）。``nvars`` 只说"要几行"，
-        # 说不出"第 5 行是 ρν̃ 还是 ρk"——SA 和 SST 的 nvars 不同但都从第 5 行起，
-        # 而 les-qkm 也是 6 行却是 ρk_sgs。初场和鬼层的填法按模型分派，所以名字要跟着
+        # 说不出"第 5 行是 ρν̃ 还是 ρk"——SA 和 SST 的 nvars 不同但都从第 5 行起。
+        # 初场和鬼层的填法按模型分派，所以名字要跟着
         # 网格一起走：这是"这一块用哪个模型"的唯一来源，内置网格和 CGNS 都从这里取。
         self.turbulence = turbulence
         self.shape = (self.nvars, *self._n_full)
