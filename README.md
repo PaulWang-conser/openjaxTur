@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 ``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
 
-**Version 1.0.0.** Current scope: CGNS meshes only (no built-in meshes; the example case generates its mesh with a script). Multi-block meshes automatically spread their blocks over all visible GPUs; single-zone meshes run on one device.
+**Version 1.1.0.** Current scope: CGNS meshes only (no built-in meshes; the example case generates its mesh with a script). Multi-block meshes automatically spread their blocks over all visible GPUs; single-zone meshes run on one device. See the [v1.1.0 release notes](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0) for the GPU-memory reductions in this release.
 
 ## Features and advantages
 
@@ -341,7 +341,7 @@ Thanks to GPT, TRAE, GLM and DeepSeek for the AI coding assistance used to build
 - [OpenCFD-IMECH](https://github.com/OpenCFD-IMECH) — the OpenCFD high-fidelity CFD codes from the Institute of Mechanics, CAS; the numerical methods, boundary treatment and validation cases of this solver follow them.
 - [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine) — thanks, my friend.
 
-Thanks to [ouyangjiahong26](https://github.com/ouyangjiahong26) for the Linux / JAX compatibility fixes and the first block-level multi-GPU runtime (PRs #5 and #6).
+Thanks to [ouyangjiahong26](https://github.com/ouyangjiahong26) for the Linux / JAX compatibility fixes and the first block-level multi-GPU runtime (PRs #5 and #6), and for the multi-block stage-memory reductions and the wall-bounded LES FP32 fix (PR #22).
 
 Thanks to [zhanghongfeix](https://github.com/zhanghongfeix) for the multi-GPU exchange fusion, redundant boundary-swap removal and device-0 isolation improvements (PR #11).
 

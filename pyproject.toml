@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openjaxTur"
-version = "1.0.0"
+version = "1.1.0"
 description = "JAX finite-difference solver for compressible Navier-Stokes on structured CGNS meshes"
 readme = "README.md"
 license = {text = "MIT"}

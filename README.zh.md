@@ -4,7 +4,7 @@
 
 `openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
-**V1.0.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。
+**V1.1.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。本版本的 GPU 显存优化见 [v1.1.0 发布说明](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0)。
 
 ## 主要特性与优势
 
@@ -335,7 +335,7 @@ V1.0 整套代码开发耗时约一个月，借助 AI 编程代理完成。整�
 - [OpenCFD-IMECH](https://github.com/OpenCFD-IMECH)：中国科学院力学研究所的高精度 CFD 程序 OpenCFD，本项目的数值方法、边界处理和验证算例均以其为参照。
 - [the-very-pulse-of-that-machine](https://github.com/the-very-pulse-of-that-machine)：感谢好友。
 
-感谢 [ouyangjiahong26](https://github.com/ouyangjiahong26)：Linux / JAX 兼容性修复和第一版块级多 GPU 运行时（PR #5、#6）。
+感谢 [ouyangjiahong26](https://github.com/ouyangjiahong26)：Linux / JAX 兼容性修复和第一版块级多 GPU 运行时（PR #5、#6），以及多块阶段显存优化和壁面 LES 的 FP32 修复（PR #22）。
 
 感谢 [zhanghongfeix](https://github.com/zhanghongfeix)：多 GPU 交换融合、冗余边界交换跳过和设备隔离优化（PR #11）。
 
