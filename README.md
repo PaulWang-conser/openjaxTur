@@ -80,6 +80,66 @@ For a multi-block mesh with more than one visible device, blocks are spread over
 - Memory notes: the initial field `cons0` is allocated in FP32 (x64 stays on only for optional FP64 geometry and diagnostics), and the warm-up compiles the whole-step jit with `lower().compile()` instead of running a copied state through it, so neither a FP64 initial field nor a warm-up copy of `cons`/`lo` is held on the device. The inviscid RHS and viscous flux are two separate jits by default (see `multiblock._FUSED_RHS`): the fused kernel was measured to raise peak memory (8440 -> 7637 MiB at 10.14M cells) with identical results and step time. Turbulence-model callbacks keep their fields in FP32 (mu_t, delta, metrics, wall distance), so the viscous flux chain is not promoted to FP64, and `test_filter` is written with slices instead of `moveaxis + pad` to cut temporaries.
 - Results are bitwise identical to a single-device run of the same mesh and settings for continuous stepping; a run restarted from a checkpoint matches to round-off.
 
+## Memory and grid-size limits
+
+### Defaults set on import
+
+Importing `openjaxTur` sets two JAX environment variables before any device is created, unless you already set them yourself: `XLA_PYTHON_CLIENT_PREALLOCATE=false` (allocate on demand instead of reserving a block up front) and `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95` (raise the BFC pool cap from 75% to 95% of free HBM). They are set together because raising the fraction while keeping preallocation on makes JAX reserve 95% of the GPU at startup (11.34 GiB requested on a 12 GiB card, which fails with `CUDA_ERROR_NOT_READY`). Set either variable in your shell to override the default; if you set the newer name `XLA_CLIENT_MEM_FRACTION`, the deprecated `XLA_PYTHON_CLIENT_MEM_FRACTION` is not filled in (jaxlib rejects both together).
+
+### What is resident, what is scratch
+
+Per grid point the solver keeps the conserved state (5 FP32 rows), the two-float low part (another 5 FP32 rows in the default `two-float` plan), and the mesh metrics and area coefficients (9 FP32 fields per block, or 9 FP64 fields with `geometry_fp64`). That is roughly 40-80 bytes per point of persistent data. Almost all of the peak is transient: the split fluxes and reconstruction buffers inside one stage jit, the 12-plane viscous flux `Ev`, and the RK stage states.
+
+Measured with the in-process `jax.local_devices()[0].memory_stats()` (`peak_bytes_in_use`), default environment, `XLA_PYTHON_CLIENT_PREALLOCATE=false` and `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`.
+
+### Reference configuration and measured peaks
+
+Reference machine: one 12 GiB consumer GPU (RTX 5070 Ti Laptop, 12227 MiB, WSL2). Reference config: uniform box DNS (mu_t = 0), `scheme=WENO7`, `vis_order=CD6`, `precision_plan=two-float`, fixed `dt`, 3 steps.
+
+| Grid (nx x ny x nz) | Cells | Blocks | Peak | Result |
+|---|---|---|---|---|
+| 600x22x768 | 10.14M | 1 | 6058 MiB (WENO7), 5820 MiB (hybrid) | OK |
+| 660x26x832 | 14.28M | 4 | 6370 MiB | OK |
+| 668x26x840 | 14.59M | 4 | 6258 MiB | OK |
+| 680x26x864 | 15.28M | 4 | 6685 MiB | OK |
+| 700x28x896 | 17.56M | 4 | 7562 MiB | OK |
+| 720x28x912 | 18.39M | 4 | 7953 MiB | OK |
+| 740x28x928 | 19.23M | 4 | 8000 MiB | OK |
+| 760x30x960 | 21.89M | 4 | 9042 MiB | OK |
+| 800x32x1024 | 26.2M | 4 | - | OOM |
+
+Practical ceiling on this card: **about 21.9M cells** (4 blocks, ~5.5M cells per block) with the default BFC allocator. A single-zone mesh is limited by one GPU to about 10-11M cells; a multi-block mesh scales because the peak is per block, not global. The 26.2M case (4 blocks, ~6.5M cells per block) still fails with BFC: the allocator cannot produce the ~9.7 GiB chunk the step jit asks for while earlier buffers are still pooled.
+
+Rule of thumb for the DNS reference config on this card: **about 0.40-0.44 GiB per million cells on the card** (17.56M: 7562 MiB; 21.89M: 9042 MiB) plus a fixed ~1.5-2 GiB per process for geometry, code and pool overhead. In these tests all 4 blocks share one GPU; when blocks are spread one per GPU each card holds one block, so the same figure applies per million cells of that block.
+
+### Turbulence models and multi-block
+
+- `les-dsm` and `sa` at 10.14M single block: about 7.3-7.6 GiB peak, ~0.28-0.29 s/step.
+- `sst` at 10.14M single block with the default BFC allocator still OOMs (it asks for ~5.5 GiB at once); `XLA_PYTHON_CLIENT_ALLOCATOR=platform` runs it, at a slower step time.
+- Multi-block runs on a 4 x 48 GB workstation (RTX 5880 Ada, hybrid-up7w7w5JAM + les-dsm + digital filter): **250M cells** (~62.5M cells per block, one block per GPU) completed one step cleanly, peak 45-47 GiB per card with the platform allocator (issue #21 and PR #22). With the default BFC pool that configuration was limited to about 160-170M cells at the old 75% cap; the new 95% default raises that cap.
+
+### Choosing the allocator
+
+- **Default BFC** (`XLA_PYTHON_CLIENT_ALLOCATOR` unset): fastest stepping, pool capped by `XLA_PYTHON_CLIENT_MEM_FRACTION` (now 0.95 by default). Good up to the practical ceiling above.
+- **Platform** (`XLA_PYTHON_CLIENT_ALLOCATOR=platform`): allocates every buffer directly from CUDA, so the pool cap and chunk fragmentation disappear and the true HBM ceiling is reachable. Measured A/B at 10.14M single block: BFC 266 ms/step vs platform 340 ms/step (~27% slower), peak 9362 vs 8484 MiB (~9% less). Use it when a run needs the last few GiB, not as a default.
+- **`XLA_PYTHON_CLIENT_MEM_FRACTION`**: leave room for the display/context. 0.95 is the default here; 0.98-0.99 can reach slightly further but BFC pool growth may fail on a large chunk (issue #21).
+- `TF_GPU_ALLOCATOR=cuda_malloc_async` did not help at 26.2M in our tests.
+
+### Per-block sizing and headroom
+
+- Each block must fit on one GPU; there is no domain decomposition inside a single zone (issue #14).
+- Measured peaks vary by 1-3 GiB between runs and block boundaries, so leave more than 1 GiB of HBM headroom per card for production runs.
+- Block sizes should be balanced: the peak is set by the largest block, and the outflow block is one cell longer than interior blocks in the example meshes.
+- Practical advice: keep each block under about 5.5M cells on a 12 GiB card for this DNS config; split the mesh into more blocks (4-8) instead of enlarging one block.
+
+### Memory-related settings and changes
+
+- `multiblock._FUSED_RHS = False` (default): the inviscid RHS and the viscous flux are two separate jits. The fused kernel was measured to allocate more temporaries (10.14M single block: 8440 vs 7637 MiB before the other changes), with identical results and step time.
+- Initial field `cons0` is allocated in FP32 (x64 stays on only for optional FP64 geometry and diagnostics); the warm-up compiles the single-block whole-step jit with `lower().compile()` instead of running a copied state through it, and multi-block warm-up no longer copies `cons`/`lo`.
+- `viscous.cd_along_axis` (CD6/CD8) uses slices and edge replication instead of `moveaxis + pad` (bitwise identical; one-variable temporary 6.8 -> 0 MiB).
+- Turbulence callbacks keep wall distance, metrics, delta and wall mask in FP32 so the viscous flux chain is not promoted to FP64; `test_filter` uses slices instead of `moveaxis + pad`; the FP32 guards use `1e-30` instead of `1e-300` (which underflows to 0 in FP32).
+- The multi-block lean path releases dead stage buffers early, RK stages 1-2 return only the high word, and the inviscid RHS is donated into the viscous divergence jit.
+
 ## Configuration reference
 
 All keys are optional unless noted; a command-line flag overrides the JSON value.

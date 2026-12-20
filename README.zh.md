@@ -80,6 +80,66 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 - 显存说明：初场 `cons0` 按 FP32 分配（x64 只为可选的 FP64 几何与诊断开着），预热用 `lower().compile()` 只编译整步 jit、不再拷一份状态空走一步，所以设备上不会多留一份 FP64 初场或预热的 `cons`/`lo` 副本。无粘右端项与粘性通量默认是两个分开的 jit（见 `multiblock._FUSED_RHS`）：融合内核实测峰值更高（10.14M 点 8440 → 7637 MiB），数值与每步耗时相同。湍流模型回调里的场（mu_t、delta、metrics、壁面距离）都按 FP32 存，避免粘性通量链被抬成 FP64；`test_filter` 改用切片+拼接代替 `moveaxis + pad`，减少临时数组。
 - 连续推进时多卡结果与相同网格和配置的单设备运行逐位一致；从检查点续算的结果在舍入误差内一致。
 
+## 显存与网格规模上限
+
+### 导入时设置的默认值
+
+导入 `openjaxTur` 时会在创建任何设备之前设置两个 JAX 环境变量，你自己已经设过就不覆盖：`XLA_PYTHON_CLIENT_PREALLOCATE=false`（按需分配，不启动就预占一大块）和 `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`（BFC 池上限由可用显存的 75% 提到 95%）。两者必须一起设：只提高 FRACTION 而保留预分配时，JAX 启动会按 95% 一次性预留（12 GiB 卡上申请 11.34 GiB，报 `CUDA_ERROR_NOT_READY` 失败）。在 shell 里设任一变量即可覆盖默认；设了新名 `XLA_CLIENT_MEM_FRACTION` 时不再写旧名 `XLA_PYTHON_CLIENT_MEM_FRACTION`（两个同时出现 jaxlib 会报错）。
+
+### 常驻量与临时量
+
+每个网格点常驻的是守恒量（5 行 FP32）、two-float 低位（缺省 `two-float` 档再加 5 行 FP32），以及每块的度量与面积系数（9 个 FP32 场，`geometry_fp64=true` 时为 9 个 FP64 场）。折合约每点 40–80 字节常驻数据。峰值几乎全部来自临时量：单阶段 jit 里的分裂通量与重构缓冲、12 平面的粘性通量 `Ev`，以及 RK 各阶段的状态。
+
+以下数据用进程内 `jax.local_devices()[0].memory_stats()` 的 `peak_bytes_in_use` 测量，默认环境（`XLA_PYTHON_CLIENT_PREALLOCATE=false`、`XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`）。
+
+### 参考配置与实测峰值
+
+参考机器：单张 12 GiB 消费级 GPU（RTX 5070 Ti Laptop，12227 MiB，WSL2）。参考配置：均匀盒子 DNS（mu_t = 0）、`scheme=WENO7`、`vis_order=CD6`、`precision_plan=two-float`、固定 `dt`、3 步。
+
+| 网格 (nx x ny x nz) | 点数 | 块数 | 峰值 | 结果 |
+|---|---|---|---|---|
+| 600x22x768 | 10.14M | 1 | 6058 MiB（WENO7），5820 MiB（hybrid） | 可跑 |
+| 660x26x832 | 14.28M | 4 | 6370 MiB | 可跑 |
+| 668x26x840 | 14.59M | 4 | 6258 MiB | 可跑 |
+| 680x26x864 | 15.28M | 4 | 6685 MiB | 可跑 |
+| 700x28x896 | 17.56M | 4 | 7562 MiB | 可跑 |
+| 720x28x912 | 18.39M | 4 | 7953 MiB | 可跑 |
+| 740x28x928 | 19.23M | 4 | 8000 MiB | 可跑 |
+| 760x30x960 | 21.89M | 4 | 9042 MiB | 可跑 |
+| 800x32x1024 | 26.2M | 4 | — | OOM |
+
+这张卡上的实际上限：默认 BFC 分配器下**约 21.9M 点**（4 块，每块约 5.5M 点）。单 zone 网格受单卡限制约 10–11M 点；多块网格能扩展是因为峰值按块算，不是全局。26.2M 点（4 块，每块约 6.5M 点）用 BFC 仍失败：步进 jit 需要一次性申请约 9.7 GiB 的大块，而此时前面的缓冲还在池里，分配器凑不出来。
+
+这张卡上 DNS 参考配置的经验值：**单卡每百万点约 0.40–0.44 GiB** 峰值（17.56M：7562 MiB；21.89M：9042 MiB），另加每进程约 1.5–2 GiB 的几何、代码与池开销。上面测试中 4 块都在同一张卡上；当各块分到不同 GPU、每卡一块时，同一数值即按该块每百万点计。
+
+### 湍流模型与多块
+
+- 10.14M 单块 `les-dsm` 与 `sa`：峰值约 7.3–7.6 GiB，约 0.28–0.29 s/步。
+- 10.14M 单块 `sst` 在默认 BFC 下仍 OOM（一次性要约 5.5 GiB）；`XLA_PYTHON_CLIENT_ALLOCATOR=platform` 可跑，但每步更慢。
+- 4 x 48 GB 工作站（RTX 5880 Ada，hybrid-up7w7w5JAM + les-dsm + 数字滤波）：**250M 点**（每块约 62.5M 点，一块一卡）单步干净通过，platform 分配器下每卡峰值 45–47 GiB（见 issue #21 与 PR #22）。同样配置在旧的 75% BFC 池上限下只能到约 160–170M 点；新的 95% 默认值抬高了这一上限。
+
+### 分配器怎么选
+
+- **默认 BFC**（不设 `XLA_PYTHON_CLIENT_ALLOCATOR`）：每步最快，池上限由 `XLA_PYTHON_CLIENT_MEM_FRACTION` 控制（现在默认 0.95）。到上面那个实际上限之前都适用。
+- **Platform**（`XLA_PYTHON_CLIENT_ALLOCATOR=platform`）：每个缓冲直接向 CUDA 申请，没有池上限和大块碎片，能触到真实 HBM 上限。10.14M 单块实测 A/B：BFC 266 ms/步，platform 340 ms/步（慢约 27%），峰值 9362 vs 8484 MiB（省约 9%）。只在差最后几 GiB 时用，不作默认。
+- **`XLA_PYTHON_CLIENT_MEM_FRACTION`**：给显示/上下文留余地。这里默认 0.95；0.98–0.99 能再挤一点，但 BFC 池增长可能在大块上失败（见 issue #21）。
+- `TF_GPU_ALLOCATOR=cuda_malloc_async` 在 26.2M 上实测没有帮助。
+
+### 分块大小与余量
+
+- 每个块必须放进一张 GPU；单 zone 内部不做区域分解（issue #14）。
+- 实测峰值会随分配器顺序和块边界波动 1–3 GiB，生产运行每卡留 1 GiB 以上余量。
+- 块大小要均衡：峰值由最大的块决定；示例网格里出口块比内部块多一个 i 单元。
+- 实用建议：这张 12 GiB 卡上此 DNS 配置每块控制在约 5.5M 点以内；宁可多切几块（4–8 块），不要放大单块。
+
+### 与显存相关的设置与改动
+
+- `multiblock._FUSED_RHS = False`（默认）：无粘右端项与粘性通量是两个分开的 jit。融合内核实测临时量更多（10.14M 单块在其他改动之前 8440 vs 7637 MiB），结果与每步耗时相同。
+- 初场 `cons0` 按 FP32 分配（x64 只为可选的 FP64 几何与诊断开着）；单块预热用 `lower().compile()` 只编译整步 jit、不再拷一份状态空走一步，多块预热也不再复制 `cons`/`lo`。
+- `viscous.cd_along_axis`（CD6/CD8）用切片+端点复制拼接代替 `moveaxis + pad`（逐位一致；单变量临时量 6.8 → 0 MiB）。
+- 湍流回调把壁面距离、metrics、delta 和壁面掩码都留在 FP32，避免粘性通量链被抬成 FP64；`test_filter` 用切片代替 `moveaxis + pad`；FP32 保护下限用 `1e-30` 而不是 `1e-300`（后者在 FP32 下溢成 0）。
+- 多块 lean 路径提前释放已用完的阶段缓冲，RK 前两阶段只返回高位，无粘右端项捐给粘性散度 jit 复用缓冲。
+
 ## 配置参考
 
 除注明必填外均为可选；命令行选项优先于 JSON 中的值。
