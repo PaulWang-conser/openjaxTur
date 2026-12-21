@@ -419,7 +419,8 @@ def load_hist(path):
     """检查点里 DPLUR 的上一物理步守恒量 U^{n-1}：按块号排的各个内区数组。
 
     没有这一项（RK3 写的、或加这一项以前写的）返回 ``None``。键名必须是 ``_hist0``、
-    ``_hist1``…… 连续无缺号；每个数组形状 (5, nk, nj, ni)、float32 或 float64 且全部有限。
+    ``_hist1``…… 连续无缺号；每个数组形状 (nvars, nk, nj, ni)（nvars 为 5、6 或 7）、
+    float32 或 float64 且全部有限。
     读盘和解码出的错包成带路径的 ``CheckpointError``。
     """
     try:
@@ -451,10 +452,10 @@ def load_hist(path):
         if array.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
             raise CheckpointError(
                 f"{path}: the DPLUR history {name} is {array.dtype}, expected float32 or float64")
-        if array.ndim != 4 or array.shape[0] != 5:
+        if array.ndim != 4 or array.shape[0] not in (5, 6, 7):
             raise CheckpointError(
                 f"{path}: the DPLUR history {name} has shape {array.shape}, expected "
-                "(5, nk, nj, ni)")
+                "(nvars, nk, nj, ni) with nvars in (5, 6, 7)")
         if not np.isfinite(array).all():
             raise CheckpointError(f"{path}: the DPLUR history {name} holds non-finite values")
         arrays.append(array)

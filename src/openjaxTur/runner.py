@@ -389,7 +389,7 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
                         "cannot restart from the checkpoint: it holds the DPLUR history of "
                         f"{len(hist_arrays)} block(s), this run has {len(started.blocks)}")
                 for block, array in zip(started.blocks, hist_arrays):
-                    shape = (5, block.grid.nk, block.grid.nj, block.grid.ni)
+                    shape = (block.grid.nvars, block.grid.nk, block.grid.nj, block.grid.ni)
                     if tuple(np.shape(array)) != shape:
                         raise SetupError(
                             "cannot restart from the checkpoint: the DPLUR history of block "
@@ -401,7 +401,8 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
                 dplur_first = 0
         if hist is None:
             hist = {block.name: multiblock._put_state(
-                np.zeros((5, block.grid.nk, block.grid.nj, block.grid.ni), dtype=np.float32),
+                np.zeros((block.grid.nvars, block.grid.nk, block.grid.nj, block.grid.ni),
+                         dtype=np.float32),
                 block.device) for block in started.blocks}
         started = replace(started, hist=hist, dplur_first=dplur_first)
     paired = config.mode() == config.MODE_TWO_FLOAT
@@ -510,11 +511,6 @@ def _check_dplur_args(args, built, kernels):
     def stop(name, text):
         raise SetupError(runtime_config.blame(sources, name, text))
 
-    model = getattr(args, "turbulence", "laminar") or "laminar"
-    if model in ("sa", "sst") or any(block.grid.nvars != 5 for block in built.blocks):
-        stop("turbulence",
-             f"time.scheme=dplur supports only the five Euler equations; turbulence={model!r} "
-             "adds transport equations and is not supported yet")
     if any(getattr(block.execution, "digital", None) is not None for block in built.blocks):
         stop("boundary_inflow",
              "time.scheme=dplur does not support boundary.inflow=\"digital_filter\" yet")
@@ -743,7 +739,7 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
             def aot_compile(cons, lo, dt, inlet):
                 shape = lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype)
                 hist0 = jax.ShapeDtypeStruct(
-                    (5, block.grid.nk, block.grid.nj, block.grid.ni), jnp.float32)
+                    (block.grid.nvars, block.grid.nk, block.grid.nj, block.grid.ni), jnp.float32)
                 stepper.lower(shape(cons[block.name]), hist0, dt, 1).compile()
         else:
             cons0 = {block.name: block.cons0 for block in built.blocks}

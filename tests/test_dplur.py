@@ -532,8 +532,6 @@ def test_dplur_config_defaults_and_cli(tmp_path):
     {"time": {"scheme": "dplur", "m_max": 0}},
     {"time": {"scheme": "dplur", "p_max": 0}},
     {"time": {"scheme": "dplur"}, "numerics": {"precision_plan": "two-float"}},
-    {"time": {"scheme": "dplur"}, "physics": {"turbulence": "sa"}},
-    {"time": {"scheme": "dplur"}, "physics": {"turbulence": "sst"}},
     {"time": {"scheme": "dplur"},
      "boundary": {"inflow": "digital_filter", "inflow_profile": "PROFILE"}},
 ])
@@ -625,16 +623,18 @@ def _write_small_cgns(path):
             pr.create_dataset(" data", data=np.array(rng, dtype=np.int32))
 
 
-def _run_e2e(mesh, out_dir, end_time, restart=None, dt=1e-4):
+def _run_e2e(mesh, out_dir, end_time, restart=None, dt=1e-4, scheme="dplur",
+             turbulence="laminar", eps=1e-6, kstep_save=1):
     out_dir.mkdir(parents=True, exist_ok=True)
     raw = {
         "case": {"name": "external_flow"},
         "mesh": {"format": "cgns", "file": str(mesh)},
         "boundary": {"wall_temperature": 1.0},
+        "physics": {"turbulence": turbulence},
         "numerics": {"scheme": "WENO7", "viscous": True, "vis_order": "CD6"},
-        "time": {"dt": dt, "end_time": end_time, "scheme": "dplur",
-                 "m_max": 4, "p_max": 20, "eps": 1e-6},
-        "output": {"dir": str(out_dir), "kstep_show": 100, "kstep_save": 1},
+        "time": {"dt": dt, "end_time": end_time, "scheme": scheme,
+                 "m_max": 4, "p_max": 20, "eps": eps},
+        "output": {"dir": str(out_dir), "kstep_show": 100, "kstep_save": kstep_save},
     }
     if restart is not None:
         raw["time"]["restart"] = str(restart)
@@ -665,3 +665,39 @@ def test_dplur_end_to_end_cgns_checkpoint_and_restart(tmp_path):
     step_r, t_r, cons_r = _run_e2e(mesh, tmp_path / "run2", 2e-4, restart=ckpts[0])
     assert step_r == 2 and t_r == pytest.approx(2e-4)
     np.testing.assert_allclose(cons_r["Zone"], cons["Zone"], rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("turbulence,nvars", [("sa", 6), ("sst", 7)])
+def test_dplur_transport_models_end_to_end_match_rk3(tmp_path, turbulence, nvars):
+    mesh = tmp_path / "small.cgns"
+    _write_small_cgns(mesh)
+    step_r, t_r, cons_r = _run_e2e(mesh, tmp_path / "rk3", 2e-4, scheme="rk3",
+                                   turbulence=turbulence)
+    step_d, t_d, cons_d = _run_e2e(mesh, tmp_path / "dplur", 2e-4, turbulence=turbulence)
+    assert (step_r, step_d) == (2, 2)
+    assert t_r == pytest.approx(2e-4) and t_d == pytest.approx(2e-4)
+    a, b = cons_r["Zone"], cons_d["Zone"]
+    assert b.shape[0] == nvars and np.isfinite(b).all()
+    inner = (slice(None), slice(LAP, LAP + 9), slice(LAP, LAP + 9), slice(LAP, LAP + 9))
+    np.testing.assert_allclose(b[inner][:5], a[inner][:5], rtol=2e-4, atol=2e-4)
+    assert float(np.mean(np.abs(b[inner][5:]))) > 0.0
+    ckpts = sorted((tmp_path / "dplur").glob("*-istep-*.npz"))
+    hist = io.load_hist(ckpts[-1])
+    assert hist is not None and hist[0].shape[0] == nvars
+
+
+def test_dplur_transport_restart_matches_uninterrupted(tmp_path):
+    mesh = tmp_path / "small.cgns"
+    _write_small_cgns(mesh)
+    step, t, cons = _run_e2e(mesh, tmp_path / "run1", 3e-4, turbulence="sst",
+                             dt=1e-4, kstep_save=1)
+    ckpts = sorted((tmp_path / "run1").glob("*-istep-*.npz"))
+    assert len(ckpts) == 3
+    hist = io.load_hist(ckpts[1])
+    assert hist is not None and hist[0].shape[0] == 7
+    step_r, t_r, cons_r = _run_e2e(mesh, tmp_path / "run2", 3e-4, turbulence="sst",
+                                   dt=1e-4, kstep_save=1, restart=ckpts[1])
+    assert step_r == 3
+    inner = (slice(None), slice(LAP, LAP + 9), slice(LAP, LAP + 9), slice(LAP, LAP + 9))
+    np.testing.assert_allclose(cons_r["Zone"][inner], cons["Zone"][inner],
+                               rtol=1e-4, atol=1e-4)

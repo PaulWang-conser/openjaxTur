@@ -1682,6 +1682,67 @@ def sst_callback(grid, params, faces=None, dxs=None, metrics=None,
                            dif_axis_map=self.dif_axis_map, params=self.params,
                            dt=dt)
 
+        def diag_fields(self, cons, block=None):
+            """DPLUR 输运方程对角预条件所需的场（内区）：k、ω 各一行 (D_eff, slope)。
+
+            ``D_eff`` 是运动扩散系数 ``(μ + σ μ_t)/ρ``（σ 按 f1 混合，与 ``sst_rhs`` 的
+            面平均扩散系数同口径）；``slope`` 是破坏项负斜率（Patankar）：k 行 ``β*ω``、
+            ω 行 ``βω``（与 ``sst_rhs`` 的 ``1 + dt·β*ω``/``1 + dt·β·ω`` 一致），壁面层为 0。
+            """
+            from .viscous import cd_along_axis, dif_bound_for_axis
+            d = cons[0]
+            dsafe = jnp.where(d > 0.0, d, 1.0)
+            u = cons[1] / dsafe
+            v = cons[2] / dsafe
+            w = cons[3] / dsafe
+            E_int = cons[4] / dsafe - 0.5 * (u * u + v * v + w * w)
+            T = jnp.where(E_int / self.params.Cv > 0.0,
+                          E_int / self.params.Cv, 1.0)
+            mu = self.params.amu_C0 * T ** 1.5 / (self.params.Tsb + T)
+            vort = vorticity_magnitude(cons[:5], self.params, self.dxs,
+                                       metrics=self.metrics,
+                                       dif_bound=self.dif_bound,
+                                       order=self.order,
+                                       dif_axis_map=self.dif_axis_map)
+            g = self.grid if block is None else block.grid
+            sl = g.inner()[1:]
+            rho_k = cons[5]
+            rho_om = jnp.where(self._wall_mask, self._wall_omega(d, mu), cons[6])
+            k = rho_k / dsafe
+            om = rho_om / dsafe
+
+            def grad(f):
+                out = []
+                for axis in self.axes:
+                    if self.dxs[axis] <= 0.0:
+                        out.append(jnp.zeros_like(f))
+                    else:
+                        out.append(cd_along_axis(f, 2 - axis, self.dxs[axis], self.order,
+                                                 bound=dif_bound_for_axis(
+                                                     self.dif_bound, axis, self.dif_axis_map)))
+                return tuple(out)
+
+            if self.metrics is None:
+                grad_k = grad(k)
+                grad_w = grad(om)
+            else:
+                grad_k = _physical_gradient(k, self.dxs, self.axes, self.order,
+                                            self.dif_bound, self.dif_axis_map, self.metrics)
+                grad_w = _physical_gradient(om, self.dxs, self.axes, self.order,
+                                            self.dif_bound, self.dif_axis_map, self.metrics)
+            mu_t, f1, _f2, _kws = sst_blend(rho_k, rho_om, mu, d, self.dw, vort,
+                                            grad_k, grad_w, self.params)
+            sig_k = f1 * SST_SIGMA_K1 + (1.0 - f1) * SST_SIGMA_K2
+            sig_w = f1 * SST_SIGMA_W1 + (1.0 - f1) * SST_SIGMA_W2
+            beta = f1 * SST_BETA1 + (1.0 - f1) * SST_BETA2
+            om_safe = jnp.maximum(om, 1e-20)
+            wall_layer = self.dw <= 0.0
+            D_k = (mu + sig_k * mu_t) / dsafe
+            D_w = (mu + sig_w * mu_t) / dsafe
+            slope_k = jnp.where(wall_layer, 0.0, SST_BETAS * om_safe)
+            slope_w = jnp.where(wall_layer, 0.0, beta * om_safe)
+            return ((D_k[sl], slope_k[sl]), (D_w[sl], slope_w[sl]))
+
     return _SST()
 
 
@@ -2111,6 +2172,36 @@ def sa_callback(grid, params, faces=None, dxs=None, metrics=None,
                           self.dxs, axes=self.axes, order=self.order,
                           metrics=self.metrics, dif_bound=self.dif_bound,
                           dif_axis_map=self.dif_axis_map, dt=dt)
+
+        def diag_fields(self, cons, block=None):
+            """DPLUR 输运方程对角预条件所需的场（内区）：运动扩散系数 D_eff 与破坏项负斜率。
+
+            返回 ``((D_eff, slope),)``：``D_eff = (μ + ρν̃)/(σρ)``（``sa_face_flux`` 的扩散系数
+            除以 ρ），``slope = 2·Cw1·fw·ν̃/dw²``（与 :func:`sa_implicit_factor` 同一份 fw，壁面层为 0）。
+            """
+            d = cons[0]
+            dsafe = jnp.where(d > 0.0, d, 1.0)
+            u = cons[1] / dsafe
+            v = cons[2] / dsafe
+            w = cons[3] / dsafe
+            E_int = cons[4] / dsafe - 0.5 * (u * u + v * v + w * w)
+            T = jnp.where(E_int / self.params.Cv > 0.0,
+                          E_int / self.params.Cv, 1.0)
+            mu = jnp.maximum(self.params.amu_C0 * T ** 1.5 / (self.params.Tsb + T), 1e-30)
+            vort = vorticity_magnitude(cons[:5], self.params, self.dxs,
+                                       metrics=self.metrics,
+                                       dif_bound=self.dif_bound,
+                                       order=self.order,
+                                       dif_axis_map=self.dif_axis_map)
+            g = self.grid if block is None else block.grid
+            sl = g.inner()[1:]
+            nu_tilde = jnp.maximum(cons[5] / dsafe, 0.0)
+            D_eff = (mu + d * nu_tilde) / (dsafe * SA_SIGMA)
+            safe_dw = jnp.maximum(self.dw, 1e-30)
+            safe_nu, _sdw, _fv2, _ft2, _S1, fw = _sa_terms(nu_tilde, self.dw, mu, d, vort)
+            slope = jnp.where(self.dw > 0.0,
+                              2.0 * SA_CW1 * fw * safe_nu / (safe_dw * safe_dw), 0.0)
+            return ((D_eff[sl], slope[sl]),)
 
     return _SA()
 

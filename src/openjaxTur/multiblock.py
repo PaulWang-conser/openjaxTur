@@ -61,8 +61,9 @@ from .mesh import (COORD_KEYS, METRIC_KEYS, CgnsError, CgnsZone, bc_kind, check_
                    compute_metrics_from_coords, face_axes, face_boundary, pad_coords,
                    shift_periodic_coords, side_of_face)
 from .schemes import HYBRID_SCHEME, HYBRID_THETAS, theta_with_ghost_layer
-from .solver import (dplur_error, dplur_pack, dplur_pad_delta, dplur_relax, dplur_residual,
-                     dplur_zero_fixed_inner, hybrid_theta_inner, inviscid_rhs, rk3_q1,
+from .solver import (dplur_error, dplur_pack, dplur_pad_delta, dplur_relax, dplur_relax_transport,
+                     dplur_residual, dplur_transport_pack, dplur_zero_fixed_inner,
+                     hybrid_theta_inner, inviscid_rhs, rk3_q1,
                      rk3_q1_exact, rk3_q1_pair, rk3_q1_pair_hi, rk3_q2, rk3_q2_exact,
                      rk3_q2_pair, rk3_q2_pair_hi, rk3_q3, rk3_q3_exact, rk3_q3_pair,
                      scales_from_sizes)
@@ -1730,6 +1731,7 @@ class BlockKernels:
         # 也可以是**逐块**的列表（CGNS 多块：每块的几何/度量不同，回调各造一份）。
         # 列表时长度必须与块数一致，按顺序配对：原来只当单个回调，
         # 多块 CGNS 用 SA/SST 时会把 list 当 callable 调，直接崩。
+        self.tur_fns = []
         if tur_rhs is None:
             self.tur_rhs = []
         elif isinstance(tur_rhs, (list, tuple)):
@@ -1737,9 +1739,11 @@ class BlockKernels:
                 raise SetupError(
                     f"tur_rhs gives {len(tur_rhs)} callbacks for {len(built.blocks)} blocks; "
                     "one per block is required when a list is passed")
+            self.tur_fns = list(tur_rhs)
             self.tur_rhs = [tur_rhs_kernel(block, fn)
                             for block, fn in zip(built.blocks, tur_rhs)]
         else:
+            self.tur_fns = [tur_rhs] * len(built.blocks)
             self.tur_rhs = [tur_rhs_kernel(block, tur_rhs) for block in built.blocks]
         self.sources = tuple(block.sources for block in built.blocks)
         self.has_source = any(self.sources)
@@ -2759,6 +2763,19 @@ class DplurKernels:
         self.swap = kernels.swap
         self.swap_ev = kernels.swap_ev
         self.swap_delta = kernels.swap_delta
+        # 湍流输运方程（SA 1 行、SST 2 行）：DPLUR 里各自用标量对角预条件与标量邻点松弛，
+        # 不并入 Euler 的 5 行 A·δU 块；回调来自 kernels.tur_fns（带 diag_fields 方法）。
+        self.tur_rhs = list(kernels.tur_rhs)
+        self.tur_fns = list(kernels.tur_fns)
+        self.nvars = [block.grid.nvars for block in self.blocks]
+        for number, block in enumerate(self.blocks):
+            if block.grid.nvars > 5 and not self.tur_rhs:
+                raise SetupError(
+                    f"block {block.name!r} has {block.grid.nvars} variables but no turbulence "
+                    "transport RHS was compiled; build the kernels with tur_rhs")
+            if block.grid.nvars > 5 and not hasattr(self.tur_fns[number], "diag_fields"):
+                raise SetupError(
+                    f"block {block.name!r} needs a turbulence callback with diag_fields for DPLUR")
         self.setup = [self._setup_kernel(block, number)
                       for number, block in enumerate(self.blocks)]
         self.pad = [self._pad_kernel(block) for block in self.blocks]
@@ -2769,6 +2786,8 @@ class DplurKernels:
 
     def _setup_kernel(self, block, number):
         inner = block.grid.inner()
+        spatial = inner[1:]
+        nvars = block.grid.nvars
         gamma = self.gamma
         metrics = self.metrics[number]
         phys = block.execution.phys
@@ -2777,14 +2796,32 @@ class DplurKernels:
         grid = block.grid
         axes = block.axes
         dxs = block.dxs
+        tur_fn = self.tur_fns[number] if nvars > 5 else None
+        ntrans = max(nvars - 5, 0)
 
         def setup(rhs_full, state_full, un_inner, uprev_inner, rhs_n_inner, mu_t_inner,
                   dt, first, dt_eff, c0):
-            res = dplur_residual(rhs_full[inner], state_full[inner], un_inner,
-                                 uprev_inner, dt, first, residual, rhs_n_inner)
-            inv_D, pack = dplur_pack(state_full, grid, gamma, metrics, dxs, axes,
+            res5 = dplur_residual(rhs_full[:5][inner], state_full[:5][inner], un_inner[:5],
+                                  uprev_inner[:5], dt, first, residual, rhs_n_inner[:5])
+            inv_D, pack = dplur_pack(state_full[:5], grid, gamma, metrics, dxs, axes,
                                      dt_eff, c0, phys, viscous=viscous, mu_t=mu_t_inner)
-            return res, res * inv_D[None], (inv_D, pack)
+            delta5 = res5 * inv_D[None]
+            if ntrans == 0:
+                return res5, delta5, (inv_D, pack, ())
+            res_t = dplur_residual(rhs_full[5:][inner], state_full[5:][inner], un_inner[5:],
+                                   uprev_inner[5:], dt, first, residual, rhs_n_inner[5:])
+            diag = tur_fn.diag_fields(state_full)
+            inv_ds, packs_t, deltas = [], [], []
+            for row in range(ntrans):
+                D_eff, slope = diag[row]
+                inv_Dt, pack_t = dplur_transport_pack(
+                    state_full[:5], grid, gamma, metrics, dxs, axes, dt_eff, c0, D_eff, slope)
+                inv_ds.append(inv_Dt)
+                packs_t.append(pack_t)
+                deltas.append(res_t[row] * inv_Dt)
+            res = jnp.concatenate([res5, res_t], axis=0)
+            delta = jnp.concatenate([delta5, jnp.stack(deltas)], axis=0)
+            return res, delta, (inv_D, pack, tuple(zip(inv_ds, packs_t)))
 
         return jax.jit(setup)
 
@@ -2802,9 +2839,20 @@ class DplurKernels:
         gamma = self.gamma
         axes = block.axes
         faces = tuple(block.faces)
+        nvars = block.grid.nvars
 
         def relax(delta_full, res_inner, state_full, pack):
-            out = dplur_relax(delta_full, res_inner, state_full, pack, grid, gamma, axes)
+            out5 = dplur_relax(delta_full[:5], res_inner[:5], state_full[:5],
+                               (pack[0], pack[1]), grid, gamma, axes)
+            if nvars == 5:
+                return dplur_zero_fixed_inner(out5, faces, grid)
+            rows = [out5]
+            for index, row in enumerate(range(5, nvars)):
+                inv_Dt, pack_t = pack[2][index]
+                out_r = dplur_relax_transport(
+                    delta_full, row, res_inner[row], inv_Dt, pack_t, grid, axes)
+                rows.append(out_r[None])
+            out = jnp.concatenate(rows, axis=0)
             return dplur_zero_fixed_inner(out, faces, grid)
 
         return jax.jit(relax)
@@ -2861,6 +2909,21 @@ class DplurKernels:
                         term(states[number])[inner])
                     du[number] = du[number] + added
             du = [item.astype(jnp.float32) for item in du]
+        if self.tur_rhs:
+            # 湍流输运行（SA 第 5 行、SST 第 5/6 行）：真实半离散 RHS（dt=None，不用 RK3 的
+            # 显式点隐式缩放）；破坏项的刚性由输运行对角里的 Patankar 斜率吸收。
+            for number, fn in enumerate(self.tur_rhs):
+                state = states[number]
+                if state.shape[0] <= 5:
+                    continue
+                extra = fn(state, None)
+                if not isinstance(extra, (tuple, list)):
+                    extra = (extra,)
+                full = jnp.zeros_like(state, dtype=du[number].dtype)
+                full = full.at[:5].set(du[number][:5])
+                for offset, field in enumerate(extra):
+                    full = full.at[5 + offset].add(field)
+                du[number] = full
         return du, mu_ts
 
 
@@ -2912,8 +2975,8 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first):
             moved = list(dplur.swap_delta(*filled))
             delta = [relax(mv, res[i], states[i], packs[i])
                      for i, (relax, mv) in enumerate(zip(dplur.relax, moved))]
-        err = (sum(float(dplur_error(d, rho0)) * n for d, n in zip(delta, sizes))
-               / sum(sizes))
+        err = (sum(float(dplur_error(d, rho0, (d[5:], un[i][5:]) if d.shape[0] > 5 else None))
+                   * n for i, (d, n) in enumerate(zip(delta, sizes))) / sum(sizes))
         states = [apply(q, d) for apply, q, d in zip(dplur.apply, states, delta)]
         states = list(dplur.swap(*states))
         iters = p + 1
@@ -2981,7 +3044,8 @@ def whole_step_dplur(dplur: DplurKernels):
                 return relax(filled, res, state, pack)
 
             delta = jax.lax.fori_loop(0, m_max, relax_body, delta)
-            err = dplur_error(delta, rho0)
+            err = dplur_error(delta, rho0,
+                              (delta[5:], un_inner[5:]) if delta.shape[0] > 5 else None)
             state_new = apply(state, delta)
             out = (state_new, p + 1, err <= eps, iters + 1)
             if cn:

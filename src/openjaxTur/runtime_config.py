@@ -485,11 +485,6 @@ def _semantic_checks(values: dict[str, Any], sources: dict[str, str],
                 sources, "precision_plan",
                 "time.scheme=dplur keeps a single FP32 state; numerics.precision_plan=\"two-float\" "
                 "is not supported (omit it or use \"fp32-exact-coeff\")"))
-        if values.get("turbulence") in ("sa", "sst"):
-            raise ConfigError(blame(
-                sources, "turbulence",
-                f"time.scheme=dplur supports only the five Euler equations; turbulence="
-                f"{values['turbulence']!r} adds transport equations and is not supported yet"))
         if values.get("boundary_inflow") == "digital_filter":
             raise ConfigError(blame(
                 sources, "boundary_inflow",

@@ -539,24 +539,30 @@ def _spatial_inner(grid):
     return grid.inner()[1:]
 
 
-def _shifted_delta_slice(grid, axis, step):
-    """只有 1 层鬼胞的 δU 数组 (5, nk+2, nj+2, ni+2) 上，内区沿计算方向偏移 step 的切片。"""
+def _shifted_spatial_slice(grid, axis, step):
+    """只有 1 层鬼胞的数组 (..., nk+2, nj+2, ni+2) 上，内区沿计算方向偏移 step 的空间切片。"""
     extents = (grid.ni, grid.nj, grid.nk)          # 计算方向 (i, j, k) 的内点数
     spatial = [slice(1, 1 + extents[2 - d]) for d in range(3)]
     a = 2 - axis
     spatial[a] = slice(1 + step, 1 + extents[axis] + step)
-    return (slice(None),) + tuple(spatial)
+    return tuple(spatial)
+
+
+def _shifted_delta_slice(grid, axis, step):
+    """只有 1 层鬼胞的 δU 数组 (rows, nk+2, nj+2, ni+2) 上，内区沿计算方向偏移 step 的切片。"""
+    return (slice(None),) + _shifted_spatial_slice(grid, axis, step)
 
 
 def dplur_pad_delta(delta_inner, faces, grid):
-    """内区 δU (5, nk, nj, ni) → 只有 1 层鬼胞的 δU 数组，并填物理边界鬼层。
+    """内区 δU (rows, nk, nj, ni) → 只有 1 层鬼胞的 δU 数组，并填物理边界鬼层。
 
     固定边界（壁面、远场、入口）的内区边界点和鬼层置 0（这些点的状态由 ``prepare`` 每次按
     边界条件写入，扰动恒为 0）；周期面按节点/格心口径复制对侧内点；出口/无反射面按零梯度
     复制边界点；入口保持 0。跨块接口的那一层由 1 层交换表（调用方）写入。
     """
     delta_inner = dplur_zero_fixed_inner(delta_inner, faces, grid)
-    full = jnp.zeros((5, grid.nk + 2, grid.nj + 2, grid.ni + 2), dtype=jnp.float32)
+    rows = delta_inner.shape[0]
+    full = jnp.zeros((rows, grid.nk + 2, grid.nj + 2, grid.ni + 2), dtype=jnp.float32)
     full = full.at[(slice(None), slice(1, 1 + grid.nk), slice(1, 1 + grid.nj),
                     slice(1, 1 + grid.ni))].set(delta_inner)
     for face in tuple(faces):
@@ -586,7 +592,7 @@ def dplur_pad_delta(delta_inner, faces, grid):
 
 
 def _face_inner_layer_compact(side, grid):
-    """一个面的内区边界点切片（无鬼胞的内区数组 (5, nk, nj, ni)）。"""
+    """一个面的内区边界点切片（无鬼胞的内区数组 (rows, nk, nj, ni)）。"""
     kz = slice(0, grid.nk)
     jy = slice(0, grid.nj)
     ix = slice(0, grid.ni)
@@ -712,6 +718,68 @@ def dplur_relax(delta, res, state, pack, grid, gamma, axes):
     return acc * inv_D[None]
 
 
-def dplur_error(delta_inner, rho0):
-    """DPLUR 收敛判据（论文式 (26)）：内区平均 ``|δρ| / ρ0``。"""
-    return jnp.mean(jnp.abs(delta_inner[0])) / rho0
+def dplur_transport_pack(state, grid, gamma, metrics, dxs, axes, dt_eff, c0, D_eff, slope):
+    """DPLUR 输运方程（SA 的 ρν̃、SST 的 ρk/ρω）的标量对角预条件数据（内区，FP32）。
+
+    输运行是标量输运方程，线性化后法向雅可比只有对角项 ``u·A_α``（不是 5×5 块）。
+    ``D_eff`` 是运动扩散系数（SA: ``(μ+ρν̃)/(σρ)``；SST: ``(μ+σ μ_t)/ρ``），``slope`` 是
+    破坏项对守恒量的负斜率（Patankar 线性化，正数），对角
+    ``D_t = c0 + Σ_α w_α Γ_{αt} + dt_eff·slope``，``Γ_{αt} = |u·A_α| + D_eff |Ajac| |A_α|² / h_α``。
+    返回 ``(inv_D, pack)``：``inv_D = 1/D_t``；``pack`` 每方向 ``(c_plus, c_minus)``，
+    ``c_± = ½ w_α (Γ_{αt} ∓ u·A_α)``（均为非负，和等于该方向的对角贡献）。
+    """
+    spatial = _spatial_inner(grid)
+    q = state[(slice(None),) + spatial].astype(jnp.float32)
+    d, rhou, rhov, rhow, _rhoE = q[:5]
+    safe_d = jnp.where(d > 0.0, d, 1.0)
+    u = rhou / safe_d
+    v = rhov / safe_d
+    w = rhow / safe_d
+    dt_eff = jnp.asarray(dt_eff, dtype=jnp.float32)
+    c0 = jnp.asarray(c0, dtype=jnp.float32)
+    jac = jnp.abs(metrics["Ajac"][spatial].astype(jnp.float32))
+    diag = c0 + dt_eff * slope.astype(jnp.float32)
+    pack = []
+    for axis in axes:
+        keys = _COFACTORS[axis]
+        A1 = metrics[keys[0]][spatial].astype(jnp.float32)
+        A2 = metrics[keys[1]][spatial].astype(jnp.float32)
+        A3 = metrics[keys[2]][spatial].astype(jnp.float32)
+        ss2 = A1 * A1 + A2 * A2 + A3 * A3
+        un = A1 * u + A2 * v + A3 * w
+        h = float(dxs[axis])
+        w_alpha = dt_eff * jac / h
+        gamma_t = jnp.abs(un) + D_eff.astype(jnp.float32) * jac * ss2 / h
+        diag = diag + w_alpha * gamma_t
+        pack.append((0.5 * w_alpha * (gamma_t - un), 0.5 * w_alpha * (gamma_t + un)))
+    return 1.0 / diag, tuple(pack)
+
+
+def dplur_relax_transport(delta_full, row, res_t, inv_D, pack, grid, axes):
+    """DPLUR 输运方程一次数据并行松弛（标量）：返回内区该行的新 δq。
+
+    ``delta_full`` 是含 1 层鬼胞的完整 δU 数组 (nvars, nk+2, nj+2, ni+2)，``row`` 是
+    该输运行的行号（SA 第 5 行、SST 第 5/6 行）；``res_t`` 是残差（内区）；``pack`` 是
+    :func:`dplur_transport_pack` 的邻点系数。
+    """
+    acc = res_t
+    for axis, (c_plus, c_minus) in zip(axes, pack):
+        plus = delta_full[(row,) + _shifted_spatial_slice(grid, axis, 1)]
+        minus = delta_full[(row,) + _shifted_spatial_slice(grid, axis, -1)]
+        acc = acc + c_plus * plus + c_minus * minus
+    return acc * inv_D
+
+
+def dplur_error(delta_inner, rho0, transport=None):
+    """DPLUR 收敛判据（论文式 (26)）：内区平均 ``|δρ| / ρ0``。
+
+    ``transport`` 给出 ``(δq_t, q_t)``（输运行的内区增量与当前守恒量）时，再取各输运行
+    ``mean(|δq|) / max(mean(|q|), 1e-12)`` 的最大值，避免输运未收敛就提前接受 U^{n+1}。
+    """
+    err = jnp.mean(jnp.abs(delta_inner[0])) / rho0
+    if transport is not None:
+        delta_t, q_t = transport
+        for index in range(delta_t.shape[0]):
+            scale = jnp.maximum(jnp.mean(jnp.abs(q_t[index])), 1e-12)
+            err = jnp.maximum(err, jnp.mean(jnp.abs(delta_t[index])) / scale)
+    return err
