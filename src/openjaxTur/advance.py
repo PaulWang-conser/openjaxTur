@@ -261,8 +261,13 @@ def run(started: StartedRun, converted_sink=None):
                    else started.step_once)
         try:
             if started.dplur:
-                # DPLUR：状态与历史一起走，交回 (U^{n+1}, U^n, 是否收敛, 内迭代次数)
-                cons, hist, converged, _iters = stepper(cons, hist, dt, first)
+                # DPLUR：状态与历史一起走，交回 (U^{n+1}, U^n, 是否收敛, 内迭代次数)；
+                # 数字滤波入口再交回新的入口状态和温度非法标记
+                if inlet is None:
+                    cons, hist, converged, _iters = stepper(cons, hist, dt, first)
+                else:
+                    cons, hist, converged, _iters, inlet, cold = stepper(
+                        cons, hist, dt, first, inlet)
             elif lo is None:
                 if inlet is None:
                     cons = stepper(cons, dt)

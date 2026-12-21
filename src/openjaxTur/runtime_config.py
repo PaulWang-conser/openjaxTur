@@ -485,10 +485,6 @@ def _semantic_checks(values: dict[str, Any], sources: dict[str, str],
                 sources, "precision_plan",
                 "time.scheme=dplur keeps a single FP32 state; numerics.precision_plan=\"two-float\" "
                 "is not supported (omit it or use \"fp32-exact-coeff\")"))
-        if values.get("boundary_inflow") == "digital_filter":
-            raise ConfigError(blame(
-                sources, "boundary_inflow",
-                "time.scheme=dplur does not support boundary.inflow=\"digital_filter\" yet"))
         if values.get("specificboundary"):
             raise ConfigError(blame(
                 sources, "specificboundary",

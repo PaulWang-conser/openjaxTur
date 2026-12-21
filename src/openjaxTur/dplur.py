@@ -8,6 +8,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from . import digitalfilter
 from .blocks import BlockSet, _device_metrics
 from .errors import SetupError
 from .kernels import BlockKernels, flux_mu_t_kernel
@@ -50,6 +51,14 @@ class DplurKernels:
         self.metrics = [_device_metrics(built, block) for block in self.blocks]
         self.prepare = kernels.prepare
         self.rhs = kernels.rhs
+        # 数字滤波入口：最多一块带 inlet（Inlet 在 kernels.digital），该块的 prepare
+        # 每步要拿本步 t^{n+1} 的入口鬼层历史；别的块仍走单参 prepare。
+        self.digital = kernels.digital
+        self.digital_block = next(
+            (number for number, block in enumerate(self.blocks)
+             if getattr(block.execution, "digital", None) is not None), None)
+        if self.digital is not None and self.digital_block is None:
+            raise SetupError("kernels.digital is set but no block carries a digital-filter inlet")
         self.flux = kernels.flux if self.viscous else []
         # 有涡黏回调的块用 flux_mu_t_kernel：同一段 viscous_fluxes 顺带交回内区 μ_t，
         # 供对角谱半径 μ_eff = μ + μ_t；层流块仍走 kernels.flux（不额外算 μ_t）。
@@ -162,6 +171,12 @@ class DplurKernels:
     def _apply_kernel(self, block, number):
         inner = block.grid.inner()
         prepare = self.prepare[number]
+        if number == self.digital_block:
+            # 数字滤波块的 prepare 要带本物理步的入口鬼层历史（t^{n+1}）。
+            def apply(state_full, delta_inner, history):
+                updated = state_full.at[inner].add(delta_inner)
+                return updated if prepare is None else prepare(updated, history)
+            return jax.jit(apply)
 
         def apply(state_full, delta_inner):
             updated = state_full.at[inner].add(delta_inner)
@@ -229,23 +244,55 @@ class DplurKernels:
         return du, mu_ts
 
 
-def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first):
-    """多块 DPLUR 一个物理步（宿主逐段调度，与单块 :func:`whole_step_dplur` 同一批内核）。
+def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first, inlet=None):
+    """多块 DPLUR 一个物理步（宿主逐段调度，与单块 whole_step_dplur 同一批内核）。
 
-    ``cons`` 是 {块名: U^n}（带鬼胞），``hist`` 是 {块名: U^{n-1}}（内区守恒量）。
-    返回 ``(final, hist_new, converged, iters)``：``final`` 是收敛后的 U^{n+1}（已 prepare +
-    跨块交换），``hist_new`` 是下一步要用的 U^{n-1}（即本步起点的内区 U^n），
-    ``converged`` 是内迭代是否在 p_max 内收敛，``iters`` 是实际内迭代次数。
+    cons 是 {块名: U^n}（带鬼胞），hist 是 {块名: U^{n-1}}（内区守恒量）。
+    返回 (final, hist_new, converged, iters)：final 是收敛后的 U^{n+1}（已 prepare +
+    跨块交换），hist_new 是下一步要用的 U^{n-1}（即本步起点的内区 U^n），
+    converged 是内迭代是否在 p_max 内收敛，iters 是实际内迭代次数。
+
+    带数字滤波入口时（dplur.digital 不是 None）：inlet 是 t^n 的入口状态，步首推进两次
+    dt/2 得到 t^{n+1} 的入口状态，内迭代全程用终点的入口历史 prepare；返回
+    (final, hist_new, converged, iters, inlet_end, cold)。否则返回 4 元组。
     """
     names = list(dplur.names)
     blocks = dplur.blocks
     inners = [block.grid.inner() for block in blocks]
     sizes = [block.grid.nk * block.grid.nj * block.grid.ni for block in blocks]
+    digital = dplur.digital
+    if digital is None:
+        if inlet is not None:
+            raise SetupError("an inlet state was given but this block set has no digital-filter "
+                             "block")
+        history = inlet_end = cold = None
+    else:
+        if inlet is None:
+            raise SetupError("the DPLUR block set has a digital-filter inlet: pass its state")
+        middle, _, bad_mid = digitalfilter.advance_compiled(digital, inlet, dt / 2)
+        end, _, bad_end = digitalfilter.advance_compiled(digital, middle, dt / 2)
+        inlet_end = end
+        cold = (digitalfilter.temperature_count(bad_mid, bad_end)
+                if digital.temperature != 0.0 else None)
+        history = end.history
     states = [cons[name] for name in names]
-    states = [prepare(q) if prepare is not None else q
-              for prepare, q in zip(dplur.prepare, states)]
+    states = [prepare(q, history) if number == dplur.digital_block else
+              (prepare(q) if prepare is not None else q)
+              for number, (prepare, q) in enumerate(zip(dplur.prepare, states))]
     states = list(dplur.swap(*states))
     un = [q[inner] for q, inner in zip(states, inners)]
+    rhs_n_fixed = None
+    if dplur.residual == "cn" and digital is not None:
+        # CN 残差里的 L(U^n) 必须按 t^n 的入口历史准备原始状态算；内迭代的状态用
+        # t^{n+1} 的 end.history 准备，两边的边界时刻不能混。
+        before = [cons[name] for name in names]
+        before = [prepare(q, inlet.history) if number == dplur.digital_block else
+                  (prepare(q) if prepare is not None else q)
+                  for number, (prepare, q) in enumerate(zip(dplur.prepare, before))]
+        before = list(dplur.swap(*before))
+        prev_rhs, _prev_mu = dplur._rhs_full(before)
+        rhs_n_fixed = [jnp.array(item[inner]) for item, inner in zip(prev_rhs, inners)]
+        del before, prev_rhs, _prev_mu
     means = [float(fn(q)) for fn, q in zip(dplur.rho_mean, states)]
     rho0 = jnp.asarray(sum(m * n for m, n in zip(means, sizes)) / sum(sizes),
                        dtype=jnp.float32)
@@ -254,13 +301,13 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first):
     c0 = jnp.where(first_flag > 0, jnp.float32(1.0), jnp.float32(1.5))
     half = 0.5 if dplur.variant == "dp2m" else 1.0
     dt_eff = jnp.where(first_flag > 0, dt_f, dt_f * jnp.float32(half))
-    rhs_n = None
+    rhs_n = rhs_n_fixed
     converged = False
     iters = 0
     for p in range(dplur.p_max):
         rhs, mu_ts = dplur._rhs_full(states)
         if dplur.residual == "cn":
-            if p == 0:
+            if p == 0 and rhs_n is None:
                 rhs_n = [jnp.array(item[inner]) for item, inner in zip(rhs, inners)]
             rhs_n_arg = rhs_n
         else:
@@ -279,7 +326,12 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first):
                      for i, (relax, mv) in enumerate(zip(dplur.relax, moved))]
         err = (sum(float(dplur_error(d, rho0, (d[5:], un[i][5:]) if d.shape[0] > 5 else None))
                    * n for i, (d, n) in enumerate(zip(delta, sizes))) / sum(sizes))
-        states = [apply(q, d) for apply, q, d in zip(dplur.apply, states, delta)]
+        if digital is None:
+            states = [apply(q, d) for apply, q, d in zip(dplur.apply, states, delta)]
+        else:
+            states = [apply(q, d, history) if number == dplur.digital_block else apply(q, d)
+                      for number, (apply, q, d) in enumerate(
+                          zip(dplur.apply, states, delta))]
         states = list(dplur.swap(*states))
         iters = p + 1
         if err <= dplur.eps:
@@ -287,15 +339,21 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first):
             break
     final = dict(zip(names, states))
     hist_new = dict(zip(names, un))
-    return final, hist_new, converged, iters
+    if digital is None:
+        return final, hist_new, converged, iters
+    return final, hist_new, converged, iters, inlet_end, cold
 
 
 def whole_step_dplur(dplur: DplurKernels):
-    """单块 DPLUR 整步 jit：``step(cons, hist, dt, first) -> (cons_new, hist_new, converged, iters)``。
+    """单块 DPLUR 整步 jit：step(cons, hist, dt, first) -> (cons_new, hist_new, converged, iters)。
 
-    整步在设备上一次调度：p 循环用 ``lax.while_loop``（收敛即停），每次内迭代的
-    m_max 次松弛用 ``lax.fori_loop``，不重算通量。输入 ``cons`` 的缓冲捐出。
-    ``hist`` 是内区 U^{n-1}（5, nk, nj, ni）；``first`` 非零表示首步 BDF1。
+    整步在设备上一次调度：p 循环用 lax.while_loop（收敛即停），每次内迭代的
+    m_max 次松弛用 lax.fori_loop，不重算通量。输入 cons 的缓冲捐出。
+    hist 是内区 U^{n-1}（5, nk, nj, ni）；first 非零表示首步 BDF1。
+
+    带数字滤波入口（dplur.digital 不是 None）时函数是
+    step(cons, hist, dt, first, inlet) -> (cons_new, hist_new, converged, iters,
+    inlet_end, cold)：步首把入口状态推进两次 dt/2，内迭代全程用终点的入口历史 prepare。
     """
     if dplur.count != 1:
         raise SetupError("whole_step_dplur needs a single-block block set")
@@ -306,23 +364,43 @@ def whole_step_dplur(dplur: DplurKernels):
     pad = dplur.pad[0]
     relax = dplur.relax[0]
     apply = dplur.apply[0]
+    digital = dplur.digital
     m_max = int(dplur.m_max)
     p_max = int(dplur.p_max)
     eps = jnp.asarray(dplur.eps, dtype=jnp.float32)
     half = jnp.asarray(0.5 if dplur.variant == "dp2m" else 1.0, dtype=jnp.float32)
     cn = dplur.residual == "cn"
 
-    def step(cons, hist, dt, first):
+    def step(cons, hist, dt, first, inlet):
         un_inner = cons[inner]
         dt32 = jnp.asarray(dt, dtype=jnp.float32)
         first_flag = jnp.asarray(first, dtype=jnp.int32)
         c0 = jnp.where(first_flag > 0, jnp.float32(1.0), jnp.float32(1.5))
         dt_eff = jnp.where(first_flag > 0, dt32, dt32 * half)
         rho0 = jnp.mean(un_inner[0])
-        state0 = prepare(cons) if prepare is not None else cons
+        if digital is None:
+            history = inlet_end = cold = None
+            state0 = prepare(cons) if prepare is not None else cons
+            rhs_n_fixed = None
+        else:
+            if inlet is None:
+                raise SetupError("the DPLUR run has a digital-filter inlet: pass its state")
+            middle, _, bad_mid = digitalfilter.advance_compiled(digital, inlet, dt / 2)
+            end, _, bad_end = digitalfilter.advance_compiled(digital, middle, dt / 2)
+            history = end.history
+            inlet_end = end
+            cold = (digitalfilter.temperature_count(bad_mid, bad_end)
+                    if digital.temperature != 0.0 else None)
+            state0 = prepare(cons, history) if prepare is not None else cons
+            rhs_n_fixed = None
+            if cn:
+                before = prepare(cons, inlet.history) if prepare is not None else cons
+                prev_rhs, _prev_mu = dplur._rhs_full([before])
+                rhs_n_fixed = jnp.array(prev_rhs[0][inner])
+                del before, prev_rhs, _prev_mu
         if cn:
             carry = (state0, jnp.int32(0), jnp.bool_(False), jnp.int32(0),
-                     jnp.zeros_like(hist))
+                     jnp.zeros_like(hist) if rhs_n_fixed is None else rhs_n_fixed)
         else:
             carry = (state0, jnp.int32(0), jnp.bool_(False), jnp.int32(0))
 
@@ -336,7 +414,8 @@ def whole_step_dplur(dplur: DplurKernels):
             rhs_full = rhs_list[0]
             mu_t_inner = mu_ts[0]
             if cn:
-                rhs_n = jnp.where(p == 0, rhs_full[inner], rhs_n)
+                first_rhs = rhs_full[inner] if rhs_n_fixed is None else rhs_n_fixed
+                rhs_n = jnp.where(p == 0, first_rhs, rhs_n)
             res, delta, pack = setup(rhs_full, state, un_inner, hist,
                                      rhs_n if cn else un_inner, mu_t_inner,
                                      dt32, first_flag, dt_eff, c0)
@@ -348,7 +427,10 @@ def whole_step_dplur(dplur: DplurKernels):
             delta = jax.lax.fori_loop(0, m_max, relax_body, delta)
             err = dplur_error(delta, rho0,
                               (delta[5:], un_inner[5:]) if delta.shape[0] > 5 else None)
-            state_new = apply(state, delta)
+            if digital is None:
+                state_new = apply(state, delta)
+            else:
+                state_new = apply(state, delta, history)
             out = (state_new, p + 1, err <= eps, iters + 1)
             if cn:
                 out = out + (rhs_n,)
@@ -356,6 +438,11 @@ def whole_step_dplur(dplur: DplurKernels):
 
         carry = jax.lax.while_loop(cond, body, carry)
         state_f, _p, done_f, iters_f = carry[:4]
-        return state_f, un_inner, done_f, iters_f
+        if digital is None:
+            return state_f, un_inner, done_f, iters_f
+        return state_f, un_inner, done_f, iters_f, inlet_end, cold
 
+    if digital is None:
+        return jax.jit(lambda cons, hist, dt, first: step(cons, hist, dt, first, None),
+                       donate_argnums=(0,))
     return jax.jit(step, donate_argnums=(0,))

@@ -511,9 +511,6 @@ def _check_dplur_args(args, built, kernels):
     def stop(name, text):
         raise SetupError(runtime_config.blame(sources, name, text))
 
-    if any(getattr(block.execution, "digital", None) is not None for block in built.blocks):
-        stop("boundary_inflow",
-             "time.scheme=dplur does not support boundary.inflow=\"digital_filter\" yet")
     if getattr(args, "specificboundary", None) or getattr(kernels, "has_callback", False):
         stop("specificboundary",
              "time.scheme=dplur does not support boundary callbacks or special boundary "
@@ -563,7 +560,10 @@ def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=No
                 fresh_hist = {name: jnp.array(q) for name, q in hist.items()}
             else:
                 fresh_hist = {block.name: hist[block.name] for block in blocks}
-            step_once(fresh, fresh_hist, dt, first)
+            if inlet is None:
+                step_once(fresh, fresh_hist, dt, first)
+            else:
+                step_once(fresh, fresh_hist, dt, first, inlet)
             return
         if lo is None:
             if inlet is None:
@@ -726,26 +726,43 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
     aot_compile = None
     if dplur is not None:
         # DPLUR 隐式推进：单块整步 jit，多块宿主逐段调度；状态单 FP32，没有 two-float 低位
+        digital = kernels.digital is not None
         if one_block:
             [block] = built.blocks
             stepper = multiblock.whole_step_dplur(dplur)
             cons0 = {block.name: block.cons0}
 
-            def step_once(q, hist, dt, first):
-                field, hist_new, converged, iters = stepper(
-                    q[block.name], hist[block.name], dt, first)
-                return {block.name: field}, {block.name: hist_new}, converged, iters
+            if digital:
+                # 数字滤波：整步 jit 多拿入口状态、多交回 (inlet_end, cold)
+                def step_once(q, hist, dt, first, inlet):
+                    field, hist_new, converged, iters, inlet_new, cold = stepper(
+                        q[block.name], hist[block.name], dt, first, inlet)
+                    return ({block.name: field}, {block.name: hist_new},
+                            converged, iters, inlet_new, cold)
+            else:
+                def step_once(q, hist, dt, first):
+                    field, hist_new, converged, iters = stepper(
+                        q[block.name], hist[block.name], dt, first)
+                    return {block.name: field}, {block.name: hist_new}, converged, iters
 
             def aot_compile(cons, lo, dt, inlet):
                 shape = lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype)
                 hist0 = jax.ShapeDtypeStruct(
                     (block.grid.nvars, block.grid.nk, block.grid.nj, block.grid.ni), jnp.float32)
-                stepper.lower(shape(cons[block.name]), hist0, dt, 1).compile()
+                args = [shape(cons[block.name]), hist0, dt, 1]
+                if digital:
+                    args.append(jax.tree_util.tree_map(
+                        lambda v: shape(v) if hasattr(v, "shape") else v, inlet))
+                stepper.lower(*args).compile()
         else:
             cons0 = {block.name: block.cons0 for block in built.blocks}
 
-            def step_once(q, hist, dt, first):
-                return multiblock.dplur_step(dplur, q, hist, dt, first)
+            if digital:
+                def step_once(q, hist, dt, first, inlet):
+                    return multiblock.dplur_step(dplur, q, hist, dt, first, inlet)
+            else:
+                def step_once(q, hist, dt, first):
+                    return multiblock.dplur_step(dplur, q, hist, dt, first)
     elif one_block:
         [block] = built.blocks
         stepper = multiblock.whole_step(kernels)

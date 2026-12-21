@@ -7,7 +7,10 @@ wall case, two-block interface exchange, configuration validation, checkpoint
 history IO and an end-to-end CGNS run with restart.
 """
 
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 
 import h5py
@@ -532,16 +535,9 @@ def test_dplur_config_defaults_and_cli(tmp_path):
     {"time": {"scheme": "dplur", "m_max": 0}},
     {"time": {"scheme": "dplur", "p_max": 0}},
     {"time": {"scheme": "dplur"}, "numerics": {"precision_plan": "two-float"}},
-    {"time": {"scheme": "dplur"},
-     "boundary": {"inflow": "digital_filter", "inflow_profile": "PROFILE"}},
 ])
 def test_dplur_config_rejections(tmp_path, extra):
     raw = _cfg(tmp_path, **extra)
-    if "boundary" in raw and raw["boundary"].get("inflow_profile") == "PROFILE":
-        profile = tmp_path / "profile.dat"
-        profile.write_text("header\n1 1 1 1 1\n")
-        raw["boundary"]["inflow_profile"] = str(profile)
-        raw["boundary"]["wall_temperature"] = 1.0
     with pytest.raises(runtime_config.ConfigError):
         runtime_config.config_from_dict(raw)
 
@@ -701,3 +697,97 @@ def test_dplur_transport_restart_matches_uninterrupted(tmp_path):
     inner = (slice(None), slice(LAP, LAP + 9), slice(LAP, LAP + 9), slice(LAP, LAP + 9))
     np.testing.assert_allclose(cons_r["Zone"][inner], cons["Zone"][inner],
                                rtol=1e-4, atol=1e-4)
+
+
+def test_dplur_config_accepts_digital_filter(tmp_path):
+    profile = tmp_path / "profile.dat"
+    profile.write_text("y rho u v T\n0 1 1 0 1\n", encoding="utf-8")
+    target = tmp_path / "target.dat"
+    target.write_text(
+        "y uu uv uw vv vw ww Lx Ly Lz\n0 1e-4 0 0 1e-4 0 1e-4 0.05 0.02 0.02\n",
+        encoding="utf-8")
+    cfg = runtime_config.config_from_dict(_cfg(
+        tmp_path, time={"scheme": "dplur"},
+        boundary={"wall_temperature": 1.0, "inflow": "digital_filter",
+                  "inflow_profile": str(profile)},
+        digitalfilter={"target": str(target), "seed": 42}))
+    assert cfg.values["time_scheme"] == "dplur"
+    assert cfg.values["boundary_inflow"] == "digital_filter"
+
+
+def _write_digital_mesh(tmp_path, blocks):
+    mesh = tmp_path / ("df_%d.cgns" % blocks)
+    script = (Path(__file__).resolve().parents[1] / "case" / "les-dsm-df-hybrid"
+              / "make_plate_df_cgns.py")
+    subprocess.run(
+        [sys.executable, str(script), "--ramp", "0.2", "--ramp-n", "8",
+         "--study", "0.1", "--study-n", "6", "--buffer-n", "3",
+         "--ny", "9", "--nz", "9", "--blocks", str(blocks), "--out", str(mesh)],
+        check=True, capture_output=True, text=True)
+    with h5py.File(mesh, "r") as f:
+        y_arr = f["Base/Zone1/GridCoordinates/CoordinateY/ data"][:]
+    y = np.asarray(y_arr[0, :, 0], dtype=np.float64)
+    inlet = tmp_path / "df_inlet.dat"
+    target = tmp_path / "df_target.dat"
+    with open(inlet, "w", encoding="utf-8") as fh:
+        fh.write("y rho u v T\n")
+        for j, yv in enumerate(y):
+            u = 0.0 if j == 0 else min(1.0, float(yv / y[-1]) ** 0.3)
+            fh.write(f"{yv:.16e} 1.0 {u:.16e} 0.0 1.0\n")
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write("y uu uv uw vv vw ww Lx Ly Lz\n")
+        for j, yv in enumerate(y):
+            amp = 0.0 if j == 0 else 1e-4
+            fh.write(f"{yv:.16e} {amp} 0.0 0.0 {amp} 0.0 {amp} 0.05 0.02 0.02\n")
+    return mesh, inlet, target
+
+
+def _run_digital(mesh, inlet, target, out_dir, end_time, *, scheme="dplur", dt=1e-5,
+                 restart=None, residual="bdf2"):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw = {
+        "case": {"name": "external_flow"},
+        "mesh": {"format": "cgns", "file": str(mesh)},
+        "boundary": {"wall_temperature": 1.0, "inflow": "digital_filter",
+                     "inflow_profile": str(inlet)},
+        "digitalfilter": {"target": str(target), "seed": 42, "temperature": 0.0, "u0": 1.0},
+        "physics": {"turbulence": "laminar"},
+        "numerics": {"scheme": "WENO7", "viscous": True, "vis_order": "CD6"},
+        "time": {"dt": dt, "end_time": end_time, "scheme": scheme, "m_max": 4,
+                 "p_max": 20, "eps": 1e-6, "implicit_residual": residual},
+        "output": {"dir": str(out_dir), "kstep_show": 1000, "kstep_save": 1},
+    }
+    if restart is not None:
+        raw["time"]["restart"] = str(restart)
+    args = runtime_config.resolve_args(
+        {}, runtime_config.config_from_dict(raw), main.build_parser().parse_args([]))
+    started = runner.start(runner.prepare(args, runner.select_mesh(args)))
+    last = None
+    for step, t, cons in runner.advance(started):
+        last = (step, t, {name: np.asarray(v) for name, v in cons.items()}, started)
+    return last
+
+
+@pytest.mark.parametrize("blocks", [1, 2])
+def test_dplur_digital_filter_inflow_matches_rk3_and_restart(tmp_path, blocks):
+    mesh, inlet, target = _write_digital_mesh(tmp_path, blocks)
+    rk3 = _run_digital(mesh, inlet, target, tmp_path / "rk3", 2e-5, scheme="rk3")
+    dplur = _run_digital(mesh, inlet, target, tmp_path / "dplur", 2e-5)
+    assert rk3[0] == dplur[0] == 2
+    for block in dplur[3].blocks:
+        a = rk3[2][block.name][block.grid.inner()]
+        b = dplur[2][block.name][block.grid.inner()]
+        rel = np.max(np.abs(a - b)) / np.max(np.abs(a))
+        assert rel < 2e-3
+    ckpts = sorted((tmp_path / "dplur").glob("*-istep-*.npz"))
+    keys = set(np.load(ckpts[-1]).files)
+    assert {"_df_vf", "_df_history", "_df_key"} <= keys
+    hist = io.load_hist(ckpts[-1])
+    assert len(hist) == blocks and all(np.isfinite(h).all() for h in hist)
+    restarted = _run_digital(mesh, inlet, target, tmp_path / "restart", 2e-5,
+                             restart=ckpts[0])
+    assert restarted[0] == 2
+    for block in dplur[3].blocks:
+        a = dplur[2][block.name][block.grid.inner()]
+        b = restarted[2][block.name][block.grid.inner()]
+        assert np.max(np.abs(a - b)) / np.max(np.abs(a)) < 1e-5
