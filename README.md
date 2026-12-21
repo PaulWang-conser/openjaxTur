@@ -266,7 +266,12 @@ for step, t, field in oj.steps(case):
 src/openjaxTur/        solver package
   runner.py            startup: mesh validation, assembly, restart, CFL report, warm-up
   advance.py           time loop: stepping, display, checkpoints, statistics, slices
-  multiblock.py        topology, block assembly, ghost exchange, RK stage orchestration
+  multiblock.py        entry point: release checks and topology flow; compatibility re-exports
+  topology.py          CGNS zone topology validation and mesh sidecar
+  exchange.py          block exchange tables and collinear audit
+  blocks.py            block assembly, boundary hooks and device helpers
+  kernels.py           RK3 kernels and stage orchestration
+  dplur.py             DPLUR / DP2M implicit stepping kernels
   device_assign.py     topology-aware block-to-device assignment
   boundary.py          boundary conditions and ghost-layer filling
   solver.py            inviscid RHS, SSP-RK3, DPLUR/DP2M math kernels, CFL report

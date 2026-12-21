@@ -16,7 +16,11 @@
 
 ## 2. 现有代码结构（与多 GPU 相关的部分）
 
-- `multiblock.py`：
+> 注：原 `multiblock.py` 已拆为 `topology.py`（拓扑/旁记）、`exchange.py`（交换表）、
+> `blocks.py`（块装配/设备辅助）、`kernels.py`（RK3 内核与调度）、`dplur.py`（DPLUR）和
+> `multiblock.py`（入口与兼容导出）；下面引用的旧行号与部分 `multiblock.` 名字需按模块名对应。
+
+- `multiblock.py`（现为入口与兼容导出层）：
   - `Topology` / `Interface`（`multiblock.py:76`、`111`）：块（zone）与 1-to-1 接口
     （`zone`、`donor_zone`、`points` 等）；块间邻接图可直接从 `Topology.interfaces` 得到。
   - `Block`（`multiblock.py:534`）：每块持有 `grid`、`coords`、`metrics`、`faces`、

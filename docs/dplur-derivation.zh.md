@@ -27,7 +27,7 @@ $$\frac{dU}{dt} = L(U), \qquad L(U) = -\left(\frac{\partial F}{\partial x} + \fr
 
 其中 `F, G, H` 为无粘通量，`L_v` 为粘性项。在 `openjaxTur` 中：
 
-- `L(U)` 由 `solver.inviscid_rhs`（无粘）与 `viscous.viscous_rhs`（粘性）相加得到；整步组装在 `multiblock.solve_step`（单块整步 jit 走 `multiblock.whole_step`）。
+- `L(U)` 由 `solver.inviscid_rhs`（无粘）与 `viscous.viscous_rhs`（粘性）相加得到；整步组装在 `kernels.solve_step`（单块整步 jit 走 `kernels.whole_step`）。
 - 曲线结构网格上，无粘 RHS 的口径是
 
 $$\left(\frac{dU}{dt}\right)^{inv}_{i} = -A_{jac}\,\frac{\hat F_{i+1/2} - \hat F_{i-1/2}}{h_\xi}$$
@@ -42,7 +42,7 @@ $$\Gamma_\alpha = |u\cdot A_\alpha| + c\,|A_\alpha|, \qquad |A_\alpha| = ss_\alp
 
 ## 2. 现有显式 SSP-RK3 回顾
 
-`solver.rk3_q1/q2/q3` 与 `multiblock.solve_step` 实现的三阶强稳定 Runge–Kutta（SSP-RK3）：
+`solver.rk3_q1/q2/q3` 与 `kernels.solve_step` 实现的三阶强稳定 Runge–Kutta（SSP-RK3）：
 
 $$U^{(1)} = U^n + \Delta t\,L(U^n)$$
 
@@ -308,7 +308,7 @@ $$\frac{1}{N_x N_y N_z}\sum_{i,j,k}\frac{|\delta\rho^p|}{\rho_0} \le \epsilon$$
 
 - **分支**：`feat/advanced-methods`（worktree `openjaxTur-wt-adv`），不新增 `.py` 源文件；测试新增 `tests/test_dplur.py`。
 - **数学核（`solver.py`）**：`flux_jacobian_vec`（解析 `A·δU`，不组装 5×5 矩阵）、`dplur_pack`（对角 `D`、`Γ_{αv}`、各方向邻点系数，逐点标量场；`mu_t` 给出时用 `μ_eff = μ + μ_t`）、`dplur_residual`（BDF1/BDF2/CN 残差）、`dplur_relax`（一次数据并行松弛，邻点用 1 层鬼胞 δU）、`dplur_transport_pack` / `dplur_relax_transport`（输运行的标量对角与邻点松弛）、`dplur_pad_delta` / `dplur_zero_fixed_inner`（1 层鬼胞填充与固定边界扰动置零，按行数泛化）、`dplur_error`（收敛判据，可选含输运行）。
-- **编排与 jit（`multiblock.py`）**：`DplurKernels` 封装逐块 jit（`setup`/`pad`/`relax`/`apply`/`rho_mean`）；带涡黏回调的块另用 `flux_mu_t_kernel`（同一次 `viscous_fluxes` 返回 `(Ev, 内区 μ_t)`），层流块仍用 `kernels.flux`；单块 `whole_step_dplur` 把整步编成一个 jit（`lax.while_loop` 跑 p 循环、`lax.fori_loop` 跑 m_max 次松弛，输入状态缓冲捐出）；多块 `dplur_step` 在宿主端逐块调度；δU 用只有 1 层鬼胞的缓冲，跨块交换复用 1 层交换表（`theta_tables` 的 1 层表，`swap_delta`），粘性通量 `Ev` 仍用整层 `swap_ev`。
+- **编排与 jit（`dplur.py`，由 `multiblock.py` 兼容导出）**：`DplurKernels` 封装逐块 jit（`setup`/`pad`/`relax`/`apply`/`rho_mean`）；带涡黏回调的块另用 `flux_mu_t_kernel`（同一次 `viscous_fluxes` 返回 `(Ev, 内区 μ_t)`），层流块仍用 `kernels.flux`；单块 `whole_step_dplur` 把整步编成一个 jit（`lax.while_loop` 跑 p 循环、`lax.fori_loop` 跑 m_max 次松弛，输入状态缓冲捐出）；多块 `dplur_step` 在宿主端逐块调度；δU 用只有 1 层鬼胞的缓冲，跨块交换复用 1 层交换表（`theta_tables` 的 1 层表，`swap_delta`），粘性通量 `Ev` 仍用整层 `swap_ev`。
 - **残差复用**：`L(U)` 与 RK3 走同一套 `inviscid_rhs` / `viscous_fluxes` / `viscous_divergence` / 源项与 `prepare` 边界准备，空间离散、通量格式和曲线度量完全一致；混合格式的 θ 场同样复用。
 - **推进循环（`advance.py` / `runner.py`）**：`StartedRun` 增加 `hist`、`dplur`、`dplur_first`；每步 `cons, hist, converged, iters = stepper(cons, hist, dt, first)`，未收敛抛 `RuntimeExecutionError`；单块用 `lower().compile()` 预热（不复制状态）；多块首步外每次内迭代重复 `prepare`+跨块交换。
 - **配置与装配（`runtime_config.py` / `main.py` / `init.py`）**：`time` 段新增上述六个键与命令行选项；`time.scheme=dplur` 时强制单 FP32（`fp32-exact-coeff`），显式 `two-float`、`digital_filter`、特殊边界脚本在配置或装配时拒绝；`m_max`/`p_max` 必须 ≥ 1、`eps > 0`。

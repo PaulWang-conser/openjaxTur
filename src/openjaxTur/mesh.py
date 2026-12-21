@@ -879,7 +879,7 @@ def read_cgns_zones(path, zone: str | None = None) -> tuple[CgnsZone, ...]:
 
     文件只能有一个 ``CGNSBase_t``，所有 zone 都必须是 Structured。只做结构校验：
     供体范围不在这里验界；连接是否配对、范围和坐标是否对得上，由入口的拓扑校验
-    （:func:`multiblock.build_topology`）负责。带 ``Periodic_t`` 的连接在这里就拒绝。
+    （:func:`topology.build_topology`）负责。带 ``Periodic_t`` 的连接在这里就拒绝。
 
     ``zone`` 给出时只读那一个：名字按归一化以后的原名匹配——两头的
     空白、名字里的连续空格不算——必须恰好一个；空名、找不到、归一化以后重名的都报错。
@@ -978,7 +978,7 @@ def one_zone(path, zone: str | None = None) -> CgnsZone:
 
     不止一个 zone 又没给名字时报错，不悄悄拿第一个。以单块网格为输入的工具和测试走这里；
     读取的规矩（单个 Base、只做结构校验、名字归一化）同 :func:`read_cgns_zones`，网格能不能算
-    另由拓扑校验（:func:`multiblock.build_topology`）说了算。
+    另由拓扑校验（:func:`topology.build_topology`）说了算。
     """
     zones = read_cgns_zones(path, zone)
     if zone is None and len(zones) != 1:

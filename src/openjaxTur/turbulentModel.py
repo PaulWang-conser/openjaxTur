@@ -606,7 +606,7 @@ def checkpoint_fields(index, model, cons, block, params, mu_t_fn=None, order=6):
     方程的模型才有。涡黏是这一刻求解器实际用的那一份（内区）。
 
     ``cons`` 是含鬼层的整块状态（``(nvars, nk+2L, nj+2L, ni+2L)``）；``block`` 是
-    ``multiblock.Block``，几何、度量和边界带都从它取。
+    ``blocks.Block``，几何、度量和边界带都从它取。
     """
     if MODEL_TABLE.get(model, (5, "none"))[1] == "none":
         # 层流/DNS：没有湍流，两个数组都不写（_meta 只记模型名）
@@ -1813,7 +1813,7 @@ SST_WT_INF = 1.0e-2
 # ============ 初场配置（JSON 的 physics.sst_tu / sst_nu_ratio / sa_nu_ratio）====
 #
 # 这三个量只影响初场和远场/入口鬼层，不影响方程本身，所以走模块级注册表而不是一路
-# 加函数参数：初场装配发生在 cases._pad_transport 和 multiblock._pad_block_transport
+# 加函数参数：初场装配发生在 cases._pad_transport 和 blocks._pad_block_transport
 # 两处，它们拿不到 args。runner 在装配以前调 set_initial_config()。
 #
 # 值为 None 表示"没配置"，各处退回模块常量（SST_TU_INF / SST_NU_RATIO_INF /
@@ -1825,7 +1825,7 @@ _INITIAL_CONFIG = {"sst_tu": None, "sst_nu_ratio": None, "sa_nu_ratio": None}
 def set_initial_config(sst_tu=None, sst_nu_ratio=None, sa_nu_ratio=None):
     """设置湍流初场的三个可配置量；None 表示用模块缺省。
 
-    由 runner 在装配块集以前调用（与 multiblock.set_turbulence_model 同一时机）。
+    由 runner 在装配块集以前调用（与 blocks.set_turbulence_model 同一时机）。
     只接受正数：sst_nu_ratio 是 omega_inf 的分母，取 0 会让初场发散。
     """
     for key, value in (("sst_tu", sst_tu),

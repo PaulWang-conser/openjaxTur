@@ -266,7 +266,12 @@ for step, t, field in oj.steps(case):
 src/openjaxTur/        求解器包
   runner.py            启动：网格校验、装配、续算、CFL 报告、预热
   advance.py           时间循环：推进、显示、检查点、统计、切片
-  multiblock.py        拓扑、块装配、鬼胞交换、RK 阶段编排
+  multiblock.py        入口：放行校验、拓扑装配流程；兼容导出下列模块的全部名字
+  topology.py          CGNS 区域拓扑校验与网格旁记
+  exchange.py          块交换表与共线审计
+  blocks.py            块装配、边界挂载、设备辅助
+  kernels.py           RK3 内核与阶段编排
+  dplur.py             DPLUR / DP2M 隐式推进内核
   device_assign.py     按拓扑邻接与负载的块到设备分配
   boundary.py          边界条件与鬼层填充
   solver.py            无粘右端项、SSP-RK3、DPLUR/DP2M 数学核、CFL 报告

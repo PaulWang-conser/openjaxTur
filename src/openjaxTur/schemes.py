@@ -547,7 +547,7 @@ SOLVE_SCHEMES = {
 # 压力梯度传感器在 UP7 / WENO7 / WENO5 三档间逐面切换。由 ``solver._rhs_along_axis`` 的混合
 # 分支调用（格式名见 HYBRID_SCHEME），阈值来自 ``numerics.theta``。
 # 传感器只在内区节点上算（星形模板只读到面鬼层）；面外侧那个节点的 θ 由 ``theta_with_ghost_layer``
-# 延拓，或在多块里由阶段层沿接口换邻块内区节点的 θ（``multiblock._plain_kernels``）。
+# 延拓，或在多块里由阶段层沿接口换邻块内区节点的 θ（``kernels._plain_kernels``）。
 #: 混合格式在 input.json（``numerics.scheme``）和命令行（``--scheme``）里的名字
 HYBRID_SCHEME = "hybrid-up7w7w5JAM"
 HYBRID_THETA1 = 0.02

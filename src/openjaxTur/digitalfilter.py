@@ -102,7 +102,7 @@ class Stream:
     """初场扰动用的流向几何：内区每条网格线
     ``(j, k)`` 沿 i 的累计弧长、首末面的当地间距和流向卷积的半宽。
 
-    只在“从头算而且 ``digitalfilter.initial > 0``”的时候由装配（``multiblock._digital_inlet``）
+    只在“从头算而且 ``digitalfilter.initial > 0``”的时候由装配（``blocks._digital_inlet``）
     算出来挂在 :class:`Inlet` 上；续算和 ``initial=0``（缺省）都是 ``None``。它只决定初场：
     不进 :class:`Plan`、不进 ``identity`` 指纹，也不进检查点。
     """
@@ -119,7 +119,7 @@ class Stream:
 class State:
     """入口在一个时刻上的状态：上一次的滤波结果、随机器的 key 和四层鬼胞的历史。
 
-    注册成 pytree（vf、key、history 是叶子）：整步的 jit（``multiblock.whole_step``）把它
+    注册成 pytree（vf、key、history 是叶子）：整步的 jit（``kernels.whole_step``）把它
     直接当参数传，推进返回新的一份。
     """
 

@@ -1,7 +1,7 @@
 """块到设备的分配：拓扑邻接 + 负载均衡（自动），或显式指定（手动）。
 
 只做主机端的规划，不碰 JAX 数组：:func:`assign_blocks` 返回每块用哪张可见设备（可见设备列表里
-的下标），:func:`multiblock.build_blocks` 再按它把每块的数组放到对应设备上。
+的下标），:func:`blocks.build_blocks` 再按它把每块的数组放到对应设备上。
 
 自动分配按设计笔记（``src/MULTIGPU/README.md`` §4.2）：先让邻近块尽量同卡（最小化跨卡接口
 权重之和），再让各卡负载尽量均匀（最大/平均负载比不超过 :data:`BALANCE_LIMIT`，可行时）。

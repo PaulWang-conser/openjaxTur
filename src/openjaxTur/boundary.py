@@ -24,7 +24,7 @@ Extension points:
   representative value only.
 - Library boundary function and special boundary scripts attach to the generic
   executor's ``callback`` and run after the regular treatment
-  (``multiblock.attach_boundaries``, ``multiblock.attach_script_boundaries``).
+  (``blocks.attach_boundaries``, ``blocks.attach_script_boundaries``).
 """
 
 from collections.abc import Mapping as MappingABC
@@ -705,7 +705,7 @@ class BoundaryExecution:
 
     mode: always ``"generic"`` for CGNS meshes.
     callback: last step of ``prepare``: the library boundary function or special
-    boundary script attached by ``multiblock.attach_boundaries`` /
+    boundary script attached by ``blocks.attach_boundaries`` /
     ``attach_script_boundaries`` (takes ``q`` only); ``None`` when absent.
     faces: six-sided read-only face descriptions used for validation.
     """

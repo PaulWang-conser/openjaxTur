@@ -441,7 +441,7 @@ def viscous_rhs(cons, grid, params, bcs, axes=(0,), dx=None, order=6, metrics=No
     fill_state_halos: False 表示调用方已在 prepare 中准备好状态。
 
     它是 viscous_fluxes 和 viscous_divergence 的顺序组合，两段之间只多传一个堆叠
-    数组。正式运行（单块和多块）在 ``multiblock.solve_step`` 里分两段调用，不经过它；
+    数组。正式运行（单块和多块）在 ``kernels.solve_step`` 里分两段调用，不经过它；
     测试用它一次算完。
     """
     if dx is None:                              # 报自己的名字，与拆分之前相同

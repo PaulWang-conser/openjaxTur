@@ -11,7 +11,7 @@ Three steps shared by the CLI and the library interface:
 
 Time stepping lives only in :func:`advance.run`. A single-zone mesh runs as one
 whole-step jit with donated buffers; multi-block meshes are scheduled block by
-block stage by stage (:func:`multiblock.solve_step`).
+block stage by stage (:func:`kernels.solve_step`).
 """
 
 from __future__ import annotations
@@ -214,7 +214,7 @@ def _pair_single(stepper, name, digital=False):
     """two-float 模式的 ``step_once``：多拿一份 lo、多交回一份新的。
 
     整步 jit 的实参顺序是 ``stepper(cons, lo, dt)``（带数字滤波时 ``stepper(cons, lo, dt,
-    inlet)``），见 :func:`multiblock.whole_step`。
+    inlet)``），见 :func:`kernels.whole_step`。
     """
     if digital:
         def step_once(q, c, dt, inlet):
@@ -229,7 +229,7 @@ def _pair_single(stepper, name, digital=False):
 
 
 def _pair_multi(kernels, *, prepared_input=False):
-    """多块逐段调度那一边的 two-float 版 ``step_once``（:func:`multiblock.solve_step` 的 lean 路径）。
+    """多块逐段调度那一边的 two-float 版 ``step_once``（:func:`kernels.solve_step` 的 lean 路径）。
 
     开了数字滤波（``kernels.digital`` 不是 ``None``）时多拿一个入口状态、多交回一份新的入口
     状态和温度标记，签名和单块的 ``_pair_single(..., digital=True)`` 一样。
@@ -616,11 +616,11 @@ def _report_geometry_range(built):
 def _start_multi(args, setup, boundary, source=None) -> StartedRun:
     """CGNS 网格的装配：装配各块、挂回调、编译、启动信息。精度在这里设置（建任何 JAX 数组以前）；放行
     校验和拓扑校验（:func:`multiblock.enter`）在它之前，不受精度开关影响。``boundary`` 是库的边界
-    函数（每块一次，只许改本块物理面的窗口，见 :func:`multiblock.attach_boundaries`），``source``
+    函数（每块一次，只许改本块物理面的窗口，见 :func:`blocks.attach_boundaries`），``source``
     是库的源项函数（只有一块的网格收），命令行都不传。
 
     只有一块时不读网格旁边的旁记：按自己的尺寸当整块，检查点的清单里没有位置；块集照旧走整步
-    jit、捐出缓冲（:func:`multiblock.whole_step`）。交回的 ``StartedRun`` 停在起点上：续算、报
+    jit、捐出缓冲（:func:`kernels.whole_step`）。交回的 ``StartedRun`` 停在起点上：续算、报
     CFL、预热和终点的步号由 :func:`start` 统一做。
     """
     one_block = len(setup.topology.zones) == 1
