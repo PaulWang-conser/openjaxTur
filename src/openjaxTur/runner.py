@@ -511,10 +511,6 @@ def _check_dplur_args(args, built, kernels):
     def stop(name, text):
         raise SetupError(runtime_config.blame(sources, name, text))
 
-    if getattr(args, "specificboundary", None) or getattr(kernels, "has_callback", False):
-        stop("specificboundary",
-             "time.scheme=dplur does not support boundary callbacks or special boundary "
-             "scripts yet")
     if config.mode() == config.MODE_TWO_FLOAT:
         stop("precision_plan",
              "time.scheme=dplur keeps a single FP32 state; numerics.precision_plan="

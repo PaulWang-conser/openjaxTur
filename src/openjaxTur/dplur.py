@@ -74,6 +74,9 @@ class DplurKernels:
         self.swap = kernels.swap
         self.swap_ev = kernels.swap_ev
         self.swap_delta = kernels.swap_delta
+        # 挂了边界回调/特殊边界脚本时，普通切口层共享点要在 prepare 后同步（和 RK3 一样）；
+        # 没有回调时是 None，路径不变。
+        self.sync = kernels.sync
         # 湍流输运方程（SA 1 行、SST 2 行）：DPLUR 里各自用标量对角预条件与标量邻点松弛，
         # 不并入 Euler 的 5 行 A·δU 块；回调来自 kernels.tur_fns（带 diag_fields 方法）。
         self.tur_rhs = list(kernels.tur_rhs)
@@ -139,9 +142,10 @@ class DplurKernels:
     def _pad_kernel(self, block):
         grid = block.grid
         faces = tuple(block.faces)
+        callback = getattr(block.execution, "callback", None) is not None
 
         def pad(delta_inner):
-            return dplur_pad_delta(delta_inner, faces, grid)
+            return dplur_pad_delta(delta_inner, faces, grid, callback=callback)
 
         return jax.jit(pad)
 
@@ -151,12 +155,13 @@ class DplurKernels:
         axes = block.axes
         faces = tuple(block.faces)
         nvars = block.grid.nvars
+        callback = getattr(block.execution, "callback", None) is not None
 
         def relax(delta_full, res_inner, state_full, pack):
             out5 = dplur_relax(delta_full[:5], res_inner[:5], state_full[:5],
                                (pack[0], pack[1]), grid, gamma, axes)
             if nvars == 5:
-                return dplur_zero_fixed_inner(out5, faces, grid)
+                return dplur_zero_fixed_inner(out5, faces, grid, callback=callback)
             rows = [out5]
             for index, row in enumerate(range(5, nvars)):
                 inv_Dt, pack_t = pack[2][index]
@@ -164,7 +169,7 @@ class DplurKernels:
                     delta_full, row, res_inner[row], inv_Dt, pack_t, grid, axes)
                 rows.append(out_r[None])
             out = jnp.concatenate(rows, axis=0)
-            return dplur_zero_fixed_inner(out, faces, grid)
+            return dplur_zero_fixed_inner(out, faces, grid, callback=callback)
 
         return jax.jit(relax)
 
@@ -279,6 +284,8 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first, inlet=Non
     states = [prepare(q, history) if number == dplur.digital_block else
               (prepare(q) if prepare is not None else q)
               for number, (prepare, q) in enumerate(zip(dplur.prepare, states))]
+    if dplur.sync is not None:
+        states = list(dplur.sync(*states))
     states = list(dplur.swap(*states))
     un = [q[inner] for q, inner in zip(states, inners)]
     rhs_n_fixed = None
@@ -332,6 +339,8 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first, inlet=Non
             states = [apply(q, d, history) if number == dplur.digital_block else apply(q, d)
                       for number, (apply, q, d) in enumerate(
                           zip(dplur.apply, states, delta))]
+        if dplur.sync is not None:
+            states = list(dplur.sync(*states))
         states = list(dplur.swap(*states))
         iters = p + 1
         if err <= dplur.eps:
@@ -357,6 +366,8 @@ def whole_step_dplur(dplur: DplurKernels):
     """
     if dplur.count != 1:
         raise SetupError("whole_step_dplur needs a single-block block set")
+    if dplur.sync is not None:
+        raise SetupError("whole_step_dplur needs a single-block block set without interface sync")
     block = dplur.blocks[0]
     inner = block.grid.inner()
     prepare = dplur.prepare[0]

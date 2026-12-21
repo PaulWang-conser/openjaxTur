@@ -173,7 +173,8 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 - 检查点与续算：DPLUR 运行的检查点额外保存每块上一物理步守恒量 `_hist{块号}`（内区，float32）；续算从它恢复 `U^{n-1}` 接着走 BDF2。从 RK3 检查点续算到 DPLUR 时没有可用历史，会提示并从 BDF1 起步。
 - 数字滤波入口：支持 `boundary.inflow="digital_filter"`。每个物理步开头把入口状态推进两次 `Δt/2`（与 RK3 相同），内迭代全程用 `t^{n+1}` 的入口鬼层历史 prepare 数字滤波块；`implicit_residual="cn"` 的 `L(U^n)` 用 `t^n` 的 `inlet.history` 单独准备原始状态计算，不混时刻；步末交回新入口状态与温度非法标记（`χ≠0` 时照常检查）。检查点同时保存 `_df_vf/_df_history/_df_key` 与 `_hist{块号}`，续算恢复入口随机流与历史。
 - 湍流模型：`laminar`/`dns`/`bl`/`les-sm`/`les-dsm`/`sa`/`sst` 均可用。Euler 5 行的对角预条件用 `μ_eff = μ + μ_t`（涡黏由 `viscous_fluxes` 同一次计算顺带返回）；`sa`/`sst` 的输运方程（SA 1 行 ρν̃，SST 2 行 ρk、ρω）不并入 Euler 的 5 行耦合块，而是在同一个内迭代里各自用标量对角预条件与标量邻点松弛（分块对角）：输运残差取真实半离散 RHS（`tur_rhs(..., dt=None)`），对角含对流谱半径、运动扩散系数 `D_eff`（SA `(μ+ρν̃)/(σρ)`，SST `(μ+σμ_t)/ρ`）与破坏项 Patankar 负斜率（SA `2·Cw1·fw·ν̃/dw²`，SST `β*ω`/`βω`），壁面 `dw≤0` 层不推进；`μ_t` 每 p 次从当前 `U^p` 刷新；收敛判据同时要求密度与各输运行相对变化 ≤ `eps`。
-- 当前限制：不支持特殊边界脚本和库边界回调。空间格式与粘性项口径与 RK3 完全相同（包括混合格式与曲线度量）。
+- 边界回调与特殊边界脚本：支持库 `boundary(q, info)` 回调与 `specificboundary` 脚本。回调仍在每次 `prepare` 末尾按写权掩码生效；回调块全部物理面/块内周期面边界点上的 δU 置零（近似 Dirichlet），每次 `apply` 后 `prepare` 重新运行回调刷新边界值；多块在 `prepare` 后按 RK3 同样顺序做切口层同步 `sync` 再跨块交换；无回调时不增开销。
+- 当前限制：无其它限制（显式 `two-float` 仍被拒绝，见上）。空间格式与粘性项口径与 RK3 完全相同（包括混合格式与曲线度量）。
 
 ## 网格与边界约定
 

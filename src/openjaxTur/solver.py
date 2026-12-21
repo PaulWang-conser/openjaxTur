@@ -553,14 +553,16 @@ def _shifted_delta_slice(grid, axis, step):
     return (slice(None),) + _shifted_spatial_slice(grid, axis, step)
 
 
-def dplur_pad_delta(delta_inner, faces, grid):
+def dplur_pad_delta(delta_inner, faces, grid, callback=False):
     """内区 δU (rows, nk, nj, ni) → 只有 1 层鬼胞的 δU 数组，并填物理边界鬼层。
 
     固定边界（壁面、远场、入口）的内区边界点和鬼层置 0（这些点的状态由 ``prepare`` 每次按
     边界条件写入，扰动恒为 0）；周期面按节点/格心口径复制对侧内点；出口/无反射面按零梯度
     复制边界点；入口保持 0。跨块接口的那一层由 1 层交换表（调用方）写入。
+    回调块（callback=True）：回调可写所有物理面/块内周期面的边界点与鬼层，这些面的内区
+    边界点 δU 一并置零（近似 Dirichlet），鬼层按周期/复制/零规则随之得到 0。
     """
-    delta_inner = dplur_zero_fixed_inner(delta_inner, faces, grid)
+    delta_inner = dplur_zero_fixed_inner(delta_inner, faces, grid, callback=callback)
     rows = delta_inner.shape[0]
     full = jnp.zeros((rows, grid.nk + 2, grid.nj + 2, grid.ni + 2), dtype=jnp.float32)
     full = full.at[(slice(None), slice(1, 1 + grid.nk), slice(1, 1 + grid.nj),
@@ -611,14 +613,15 @@ def _face_inner_layer_compact(side, grid):
     raise ValueError(f"unknown face side: {side}")
 
 
-def dplur_zero_fixed_inner(delta, faces, grid):
+def dplur_zero_fixed_inner(delta, faces, grid, callback=False):
     """把固定边界（壁面、远场、入口）内区边界点上的 δU 置零。
 
     松弛输出、收敛判据和 ``U^p + δU`` 都要求这些点的边界扰动严格为 0（边界值由
     ``prepare`` 每次按边界条件写入）；补鬼胞前也先过一遍这个函数。
+    回调块（callback=True）把回调可写的全部物理面/块内周期面边界点都置零。
     """
     for face in tuple(faces):
-        if getattr(face, "kind", None) not in (WALL, FARFIELD, INFLOW):
+        if not callback and getattr(face, "kind", None) not in (WALL, FARFIELD, INFLOW):
             continue
         delta = delta.at[_face_inner_layer_compact(face.side, grid)].set(0.0)
     return delta

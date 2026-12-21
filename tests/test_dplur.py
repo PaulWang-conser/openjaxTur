@@ -7,6 +7,7 @@ wall case, two-block interface exchange, configuration validation, checkpoint
 history IO and an end-to-end CGNS run with restart.
 """
 
+import json
 import subprocess
 import sys
 from dataclasses import replace
@@ -542,11 +543,11 @@ def test_dplur_config_rejections(tmp_path, extra):
         runtime_config.config_from_dict(raw)
 
 
-def test_dplur_config_rejects_specific_boundary(tmp_path):
+def test_dplur_config_accepts_specific_boundary(tmp_path):
     raw = _cfg(tmp_path, time={"scheme": "dplur"})
-    raw["specificboundary"] = "some_script"
-    with pytest.raises(runtime_config.ConfigError, match="special boundary"):
-        runtime_config.config_from_dict(raw)
+    raw["specificboundary"] = "blow_suction_wall.py"
+    cfg = runtime_config.config_from_dict(raw)
+    assert cfg.values["specificboundary"] == "blow_suction_wall.py"
 
 
 def test_load_hist_roundtrip_and_errors(tmp_path):
@@ -791,3 +792,154 @@ def test_dplur_digital_filter_inflow_matches_rk3_and_restart(tmp_path, blocks):
         a = dplur[2][block.name][block.grid.inner()]
         b = restarted[2][block.name][block.grid.inner()]
         assert np.max(np.abs(a - b)) / np.max(np.abs(a)) < 1e-5
+
+
+
+def _write_two_zone_cgns(path):
+    ni = nj = nk = 9
+
+    def add_zone(base, name, x0, x1, bcs, conns):
+        zone = base.create_group(name)
+        zone.attrs["label"] = np.bytes_("Zone_t")
+        zone.create_dataset(" data", data=np.array(
+            [[ni, nj, nk], [ni - 1, nj - 1, nk - 1], [0, 0, 0]], dtype=np.int32))
+        zt = zone.create_group("ZoneType")
+        zt.attrs["label"] = np.bytes_("ZoneType_t")
+        zt.create_dataset(" data", data=np.bytes_(b"Structured"))
+        gc = zone.create_group("GridCoordinates")
+        gc.attrs["label"] = np.bytes_("GridCoordinates_t")
+        x = np.linspace(x0, x1, ni)
+        y = np.linspace(0.0, 1.0, nj)
+        z = np.linspace(0.0, 1.0, nk)
+        X = np.broadcast_to(x[None, None, :], (nk, nj, ni))
+        Y = np.broadcast_to(y[None, :, None], (nk, nj, ni))
+        Z = np.broadcast_to(z[:, None, None], (nk, nj, ni))
+        for cname, arr in (("CoordinateX", X), ("CoordinateY", Y), ("CoordinateZ", Z)):
+            g = gc.create_group(cname)
+            g.attrs["label"] = np.bytes_("DataArray_t")
+            g.create_dataset(" data", data=np.asarray(arr, dtype=np.float64))
+        zbc = zone.create_group("ZoneBC")
+        zbc.attrs["label"] = np.bytes_("ZoneBC_t")
+        for bname, bc, rng in bcs:
+            g = zbc.create_group(bname)
+            g.attrs["label"] = np.bytes_("BC_t")
+            g.create_dataset(" data", data=np.bytes_(bc.encode()))
+            pr = g.create_group("PointRange")
+            pr.attrs["label"] = np.bytes_("IndexRange_t")
+            pr.create_dataset(" data", data=np.array(rng, dtype=np.int32))
+        zgc = zone.create_group("ZoneGridConnectivity")
+        zgc.attrs["label"] = np.bytes_("ZoneGridConnectivity_t")
+        for cname, donor, rng, drng in conns:
+            g = zgc.create_group(cname)
+            g.attrs["label"] = np.bytes_("GridConnectivity1to1_t")
+            g.create_dataset(" data", data=np.bytes_(donor.encode()))
+            pr = g.create_group("PointRange")
+            pr.attrs["label"] = np.bytes_("IndexRange_t")
+            pr.create_dataset(" data", data=np.array(rng, dtype=np.int32))
+            pd = g.create_group("PointRangeDonor")
+            pd.attrs["label"] = np.bytes_("IndexRange_t")
+            pd.create_dataset(" data", data=np.array(drng, dtype=np.int32))
+            tr = g.create_group("Transform")
+            tr.attrs["label"] = np.bytes_("int[3]")
+            tr.create_dataset(" data", data=np.array([1, 2, 3], dtype=np.int32))
+
+    with h5py.File(path, "w") as f:
+        base = f.create_group("Base")
+        base.attrs["label"] = np.bytes_("CGNSBase_t")
+        base.create_dataset(" data", data=np.array([3, 3], dtype=np.int32))
+        common = [
+            ("j-minus", "BCWall", [[1, 1, 1], [ni, 1, nk]]),
+            ("j-plus", "BCFarfield", [[1, nj, 1], [ni, nj, nk]]),
+            ("k-minus", "BCFarfield", [[1, 1, 1], [ni, nj, 1]]),
+            ("k-plus", "BCFarfield", [[1, 1, nk], [ni, nj, nk]]),
+        ]
+        add_zone(base, "Zone1", 0.0, 0.5,
+                 [("i-minus", "BCFarfield", [[1, 1, 1], [1, nj, nk]])] + common,
+                 [("i-plus-to-Zone2", "Zone2", [[ni, 1, 1], [ni, nj, nk]],
+                   [[1, 1, 1], [1, nj, nk]])])
+        add_zone(base, "Zone2", 0.5, 1.0,
+                 [("i-plus", "BCFarfield", [[ni, 1, 1], [ni, nj, nk]])] + common,
+                 [("i-minus-to-Zone1", "Zone1", [[1, 1, 1], [1, nj, nk]],
+                   [[ni, 1, 1], [ni, nj, nk]])])
+    path.with_suffix(".json").write_text(
+        json.dumps({"global_vertices": [17, 9, 9]}), encoding="utf-8")
+
+
+def _wall_scale_callback(q, info):
+    if "j-" not in info.faces:
+        return q
+    kz, jy, ix = info.edge("j-")
+    q = q.at[:, kz, jy, ix].set(q[:, kz, jy, ix] * 1.01)
+    hz, hj, hi = info.ghosts("j-")
+    q = q.at[:, hz, hj, hi].set(q[:, hz, hj, hi] * 0.99)
+    return q
+
+
+def _run_boundary(mesh, out_dir, end_time, *, scheme="dplur", dt=1e-4,
+                  restart=None, boundary=None, specific=None):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw = {
+        "case": {"name": "external_flow"},
+        "mesh": {"format": "cgns", "file": str(mesh)},
+        "boundary": {"wall_temperature": 1.0},
+        "physics": {"turbulence": "laminar"},
+        "numerics": {"scheme": "WENO7", "viscous": True, "vis_order": "CD6"},
+        "time": {"dt": dt, "end_time": end_time, "scheme": scheme, "m_max": 4,
+                 "p_max": 20, "eps": 1e-6},
+        "output": {"dir": str(out_dir), "kstep_show": 1000, "kstep_save": 1},
+    }
+    if restart is not None:
+        raw["time"]["restart"] = str(restart)
+    if specific is not None:
+        raw["specificboundary"] = specific
+    args = runtime_config.resolve_args(
+        {}, runtime_config.config_from_dict(raw), main.build_parser().parse_args([]))
+    started = runner.start(runner.prepare(args, runner.select_mesh(args)),
+                           boundary=boundary)
+    last = None
+    for step, t, cons in runner.advance(started):
+        last = (step, t, {name: np.asarray(v) for name, v in cons.items()}, started)
+    return last
+
+
+@pytest.mark.parametrize("blocks", [1, 2])
+def test_dplur_boundary_callback_matches_rk3_and_restart(tmp_path, blocks):
+    mesh = tmp_path / "cb.cgns"
+    if blocks == 1:
+        _write_small_cgns(mesh)
+        dt = 1e-4
+    else:
+        _write_two_zone_cgns(mesh)
+        dt = 1e-3
+    rk3 = _run_boundary(mesh, tmp_path / "rk3", 2 * dt, scheme="rk3", dt=dt,
+                        boundary=_wall_scale_callback)
+    dplur = _run_boundary(mesh, tmp_path / "dplur", 2 * dt, dt=dt,
+                          boundary=_wall_scale_callback)
+    assert rk3[0] == dplur[0] == 2
+    for block in dplur[3].blocks:
+        a = rk3[2][block.name][block.grid.inner()]
+        b = dplur[2][block.name][block.grid.inner()]
+        assert np.max(np.abs(a - b)) / np.max(np.abs(a)) < 2e-3
+    ckpts = sorted((tmp_path / "dplur").glob("*-istep-*.npz"))
+    restarted = _run_boundary(mesh, tmp_path / "restart", 2 * dt, dt=dt,
+                              restart=ckpts[0], boundary=_wall_scale_callback)
+    assert restarted[0] == 2
+    for block in dplur[3].blocks:
+        a = dplur[2][block.name][block.grid.inner()]
+        b = restarted[2][block.name][block.grid.inner()]
+        assert np.max(np.abs(a - b)) / np.max(np.abs(a)) < 1e-5
+
+
+def test_dplur_specific_boundary_script_matches_rk3(tmp_path):
+    mesh = tmp_path / "small.cgns"
+    _write_small_cgns(mesh)
+    rk3 = _run_boundary(mesh, tmp_path / "rk3", 2e-4, scheme="rk3",
+                        specific="blow_suction_wall.py")
+    dplur = _run_boundary(mesh, tmp_path / "dplur", 2e-4,
+                          specific="blow_suction_wall.py")
+    assert rk3[0] == dplur[0] == 2
+    block = dplur[3].blocks[0]
+    a = rk3[2][block.name][block.grid.inner()]
+    b = dplur[2][block.name][block.grid.inner()]
+    assert np.max(np.abs(a - b)) / np.max(np.abs(a)) < 2e-3
+    assert np.isfinite(b).all()

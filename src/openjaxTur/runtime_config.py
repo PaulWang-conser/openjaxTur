@@ -485,10 +485,6 @@ def _semantic_checks(values: dict[str, Any], sources: dict[str, str],
                 sources, "precision_plan",
                 "time.scheme=dplur keeps a single FP32 state; numerics.precision_plan=\"two-float\" "
                 "is not supported (omit it or use \"fp32-exact-coeff\")"))
-        if values.get("specificboundary"):
-            raise ConfigError(blame(
-                sources, "specificboundary",
-                "time.scheme=dplur does not support a special boundary script yet"))
 
     fmt = values.get("mesh_format")
     if fmt is not None and fmt not in MESH_FORMATS:
