@@ -6,7 +6,9 @@
 ``started`` 是启动函数的返回值，带着本次的 ``args``、有序的 ``blocks``、``params``、起点
 ``cons``（{块名: 数组}）、``t``、``step``、``total_steps``、``prefix``、``step_once(cons, dt)``
 和检查点布局。单块的 ``step_once`` 在里面把数组拆开交给整步 jit，多块直接走
-``solve_step``；这里只看见同一份块状态。
+``solve_step``；这里只看见同一份块状态。``time.scheme=dplur`` 时 ``step_once(cons, hist, dt,
+first)`` 多拿一份上一物理步内区守恒量 ``hist`` 和首步 BDF1 标志 ``first``，交回
+``(cons, hist, converged, iters)``，收敛失败抛 ``RuntimeExecutionError``。
 
 每算完一步交出 ``(step, t, cons)``：先更新时钟，再输出，再交场。命令行和库接口（``oj.run``、
 ``oj.steps``）走的都是这个循环。``cons`` 带鬼胞，到下一步开始以前有效：整步的 jit 可能把输入的
@@ -58,6 +60,9 @@ class StartedRun:
     digital: object = None             # 数字滤波入口的 Inlet；没开是 None
     inlet: object = None               # 入口在 tₙ 的 State；由 start 填（initial_state 或 restore）
     lo: dict = None                    # two-float 模式的 pair 低位 {块名: 数组}；别的模式是 None
+    hist: dict = None                  # DPLUR 的上一物理步内区守恒量 U^{n-1} {块名: 数组}；别的模式是 None
+    dplur: bool = False                # time.scheme=dplur（隐式 DPLUR 推进）
+    dplur_first: int = 1               # DPLUR 下一步是否走首步 BDF1（1 是、0 否）
     mu_t_fn: object = None             # 湍流涡黏回调（存盘时算 mu_t 用）；层流是 None
     effective_vis_order: int = 6       # 粘性导数的阶数（存盘时算 mu_t 用）
     restart_turbulence: dict = None    # 续算读回的湍流字段：mu_t/transport/model/recorded
@@ -159,7 +164,7 @@ def _state_valid(cons, lo, blocks, params, checks, *, closed_cv=False):
     return bool(flags[0] if len(flags) == 1 else _reduce_flags(flags))
 
 
-def _save_bad_state(started, cons, lo, t, step, dt):
+def _save_bad_state(started, cons, lo, t, step, dt, hist=None):
     """把非法状态这一步按检查点格式写成调试 npz，返回 (路径, 首个坏点文字)。
 
     文件名 ``<out_dir>/<prefix>-bad-istep-XXXXXXXX.npz``，不占正常检查点名、
@@ -182,6 +187,8 @@ def _save_bad_state(started, cons, lo, t, step, dt):
         else:
             field = np.array(io.primitive_array(cons[block.name][inner], params))
         fields[f"b{index}"] = field
+        if hist is not None:
+            extra[f"_hist{index}"] = np.asarray(hist[block.name], dtype=np.float32)
         if not detail:
             bad = invalid_point(field, wide=False)
             if bad is not None:
@@ -230,6 +237,8 @@ def run(started: StartedRun, converted_sink=None):
     cons, t, step = started.cons, started.t, started.step
     inlet = started.inlet              # 数字滤波入口在 tₙ 的状态；没开是 None
     lo = started.lo                    # two-float 模式的 pair 低位；别的模式是 None
+    hist = started.hist                # DPLUR 的上一物理步内区守恒量 U^{n-1}；别的模式是 None
+    first = started.dplur_first        # DPLUR 下一步是否走首步 BDF1
     t0 = time.time()
     valid_checks = [_valid_check(block, lo is not None, cv=params.Cv) for block in blocks]
     digital_dev = next((getattr(block, "device", None) for block in blocks
@@ -251,7 +260,10 @@ def run(started: StartedRun, converted_sink=None):
                    if (prepared and started.prepared_step_once is not None)
                    else started.step_once)
         try:
-            if lo is None:
+            if started.dplur:
+                # DPLUR：状态与历史一起走，交回 (U^{n+1}, U^n, 是否收敛, 内迭代次数)
+                cons, hist, converged, _iters = stepper(cons, hist, dt, first)
+            elif lo is None:
                 if inlet is None:
                     cons = stepper(cons, dt)
                 else:
@@ -268,6 +280,15 @@ def run(started: StartedRun, converted_sink=None):
                 "runtime error (time stepping): "
                 f"case={args.case} step={step + 1} t={t} dt={dt} {started.where} "
                 f"original exception={type(exc).__name__}: {exc}") from exc
+        if started.dplur:
+            first = 0
+            if not bool(converged):
+                raise RuntimeExecutionError(
+                    "runtime error (implicit solver): "
+                    f"case={args.case} step={step + 1} t={t} dt={dt} {started.where} "
+                    f"the DPLUR inner iteration did not converge within p_max="
+                    f"{getattr(args, 'p_max', 20)} iterations (eps="
+                    f"{getattr(args, 'eps', 1e-5):g}, m_max={getattr(args, 'm_max', 4)})")
         prepared = True
         if cold is not None:
             pending_colds.append((cold, step + 1, previous, dt))
@@ -302,7 +323,7 @@ def run(started: StartedRun, converted_sink=None):
                             f"case={args.case} step={c_step} t={c_t} dt={c_dt} "
                             f"{started.where} the inlet temperature of row {row} is "
                             f"non-positive or non-finite in the {where} stage")
-                path, detail = _save_bad_state(started, cons, lo, t, step, dt)
+                path, detail = _save_bad_state(started, cons, lo, t, step, dt, hist=hist)
                 print(f"invalid state at step {step} t={t:.6f}: "
                       f"{detail or 'non-finite or non-positive rho/T'}; saved {path}")
                 raise RuntimeExecutionError(
@@ -433,6 +454,16 @@ def run(started: StartedRun, converted_sink=None):
                             mu_t_fn=callbacks[index],
                             order=started.effective_vis_order)
                         extra = {**(extra or {}), **fields}
+                if started.dplur and hist is not None:
+                    # DPLUR 的 U^{n-1}（内区守恒量）跟着检查点走：续算直接接着 BDF2
+                    hist_extra = {}
+                    for index, block in enumerate(blocks):
+                        term = np.array(hist[block.name], dtype=np.float32)
+                        if not np.isfinite(term).all():
+                            raise ValueError(
+                                f"the DPLUR history of block {block.name} holds non-finite values")
+                        hist_extra[f"_hist{index}"] = term
+                    extra = {**(extra or {}), **hist_extra}
                 io.save_checkpoint(path, {f"b{index}": field for index, field in converted.items()},
                                    meta, blocks=started.checkpoint_listing, extra=extra,
                                    atomic=True)

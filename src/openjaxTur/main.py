@@ -60,6 +60,28 @@ def build_parser(explicit_only=False):
         help="fixed time step (required; CFL adaptation is no longer offered)")
     add("--end-time", type=float, default=0.2,
         help="the run stops when the accumulated time reaches this (JSON key time.end_time)")
+    add("--time-scheme", dest="time_scheme", default="rk3",
+        choices=runtime_config.TIME_SCHEMES,
+        help="time integration: rk3 (explicit SSP-RK3, default) or dplur (implicit BDF2/DP2M "
+             "with data-parallel lower-upper relaxation; JSON key time.scheme)")
+    add("--implicit-variant", dest="implicit_variant",
+        default=runtime_config.DEFAULT_IMPLICIT_VARIANT,
+        choices=runtime_config.IMPLICIT_VARIANTS,
+        help="DPLUR variant: dp2 (default, Eq. (22), diagonal and residual both use dt) or dp2m "
+             "(Eq. (25), diagonal dt/2 with residual dt*L(U^p); use small/moderate CFL or "
+             "--implicit-residual cn); JSON key time.implicit_variant")
+    add("--implicit-residual", dest="implicit_residual", default="bdf2",
+        choices=runtime_config.IMPLICIT_RESIDUALS,
+        help="DPLUR residual fixed point: bdf2 (default, Eq. (25)) or cn (strict Eq. (24)); "
+             "JSON key time.implicit_residual")
+    add("--m-max", dest="m_max", type=int, default=4,
+        help="DPLUR relaxation steps per inner iteration (default 4); JSON key time.m_max")
+    add("--p-max", dest="p_max", type=int, default=20,
+        help="DPLUR maximum inner iterations per physical step (default 20); JSON key "
+             "time.p_max")
+    add("--eps", type=float, default=1e-5,
+        help="DPLUR inner-iteration convergence tolerance on mean(|delta rho|)/rho0 "
+             "(default 1e-5); JSON key time.eps")
     add("--Re", type=float, default=1.0e3)
     add("--Ama", type=float, default=0.1)
     add("--ref-t", type=float, default=None,

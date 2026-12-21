@@ -160,7 +160,7 @@ def dif_bound_for_axis(dif_bound, axis, dif_axis_map=(0, 1, 2)):
 def viscous_fluxes(cons, grid, params, bcs, axes=(0,), dx=None, order=6, metrics=None,
                    dif_bound=None, zero_state_ghosts=False, dif_axis_map=(0, 1, 2),
                    farfield=None, faces=None, fill_state_halos=True, area=None,
-                   mu_t_fn=None, prt=None, tur_state=None):
+                   mu_t_fn=None, prt=None, tur_state=None, return_mu_t=False):
     """粘性通量 Ev，是 viscous_rhs 的前半段。cons 为含鬼胞尺寸但鬼胞未填的守恒量；
     内部先填鬼胞（``fill_state_halos=False`` 表示调用方已在 prepare 中准备好状态）。
 
@@ -180,6 +180,8 @@ def viscous_fluxes(cons, grid, params, bcs, axes=(0,), dx=None, order=6, metrics
     返回堆叠数组 (4·len(axes), nk+8, nj+8, ni+8)：``axes`` 里每个计算方向占四个平面，
     依次是三个动量方向的粘性通量和能量通量，按 ``axes`` 的顺序排列。不求解的方向
     （``dx[axis] <= 0``）也算出平面，只是 viscous_divergence 不对它求导。
+    ``return_mu_t=True`` 时返回 ``(fluxes, mu_t)``，``mu_t`` 是与 ``fluxes`` 同空间形状的
+    涡黏场（``mu_t_fn is None`` 时为全零场）；DPLUR 对角预条件用它把 μ_t 并入谱半径。
 
     物理面和块内周期面上的 Ev 鬼胞在这里按单块的规则填好；其余面上的鬼胞是按本块
     本地的守恒量算出来的值。多块路径在交换守恒量以后调用本函数，再用接口上的交换
@@ -282,6 +284,7 @@ def viscous_fluxes(cons, grid, params, bcs, axes=(0,), dx=None, order=6, metrics
     if mu_t_fn is None:
         mu_eff = mu
         muc = mu * params.cp_over_pr
+        mu_t = jnp.zeros_like(mu) if return_mu_t else None
     else:
         derivs = (ux, uy, uz, vx, vy, vz, wx, wy, wz)
         # 曲线网格：cov() 给的是 J 缩放梯度（少一次 Ajac）。粘性通量那边靠
@@ -362,8 +365,10 @@ def viscous_fluxes(cons, grid, params, bcs, axes=(0,), dx=None, order=6, metrics
             Ev_stack = zero_nonperiodic_ghosts(Ev_stack, bcs)
         fluxes.append(Ev_stack)
     if not fluxes:                     # 没有计算方向：给一个空的堆叠数组，求导那一段自然得零
-        return jnp.zeros((0, *grid.shape[1:]), dtype=s11.dtype)
-    return jnp.concatenate(fluxes, axis=0)
+        ev = jnp.zeros((0, *grid.shape[1:]), dtype=s11.dtype)
+    else:
+        ev = jnp.concatenate(fluxes, axis=0)
+    return (ev, mu_t) if return_mu_t else ev
 
 
 def viscous_divergence(fluxes, grid, axes=(0,), dx=None, order=6, metrics=None,

@@ -96,6 +96,12 @@ def configure_runtime(args) -> None:
     plan = getattr(args, "precision_plan", None)
     if plan is None:
         plan = runtime_config.DEFAULT_PRECISION_PLAN
+    if getattr(args, "time_scheme", "rk3") == "dplur":
+        # DPLUR 的 δU 与状态都用单 FP32（不用 two-float pair）：强制单 FP32 档
+        if plan != config.MODE_EXACT_COEFF:
+            print("note: time.scheme=dplur keeps a single-FP32 state; "
+                  "precision-plan is fp32-exact-coeff")
+        plan = config.MODE_EXACT_COEFF
     config.set_mode(plan)
     config.set_geometry_fp64(bool(getattr(args, "geometry_fp64", False)))
     configure_compile_cache(args)

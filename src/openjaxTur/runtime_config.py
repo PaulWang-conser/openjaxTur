@@ -28,6 +28,15 @@ VIS_ORDERS = ("CD6", "CD8")
 #   fp32-exact-coeff = 状态单 FP32，RK 系数用 pair 精确表示
 PRECISION_PLANS = ("fp32-exact-coeff", "two-float")
 DEFAULT_PRECISION_PLAN = "two-float"
+# 时间推进：rk3（缺省，显式 SSP-RK3）或 dplur（隐式 BDF2/DP2M + 对角预条件数据并行松弛）
+TIME_SCHEMES = ("rk3", "dplur")
+# DPLUR 变体：dp2（缺省，论文式 (22)，对角与残差同为 Δt，大步长下内迭代更稳）或 dp2m（式 (25)，
+# 对角 Δt/2、残差 Δt·L(U^p)，适合中小 CFL 或配 residual="cn"）
+# 注：DPLUR 的默认变体取 dp2，理由见 docs/dplur-derivation.zh.md 第 9 节（长跑实测）
+IMPLICIT_VARIANTS = ("dp2m", "dp2")
+DEFAULT_IMPLICIT_VARIANT = "dp2"
+# DPLUR 残差固定点：bdf2（缺省，论文式 (25)）或 cn（式 (24) 的严格残差）
+IMPLICIT_RESIDUALS = ("bdf2", "cn")
 # 湍流模型的合法取值（turbulentModel.MODEL_TABLE 的另一份，避免循环导入）。
 # laminar/dns: mu_t ≡ 0；bl: 零方程 RANS；les-*: 亚格子模型族，每种一个名字
 # （les-sm 是静态 Smagorinsky，les-dsm 是 Germano-Lilly 动态 Smagorinsky）。
@@ -103,6 +112,16 @@ _SCHEMA = {
         "resetmean": ("bool", "resetmean"),
         # 续算时网格身份（坐标、1to1 连接）或物性和检查点对不上，默认报错；有意迁移时显式放行
         "restart_allow_mismatch": ("bool", "restart_allow_mismatch"),
+        # 时间推进：rk3（缺省，显式 SSP-RK3）或 dplur（隐式 BDF2/DP2M + 对角预条件数据并行松弛）
+        "scheme": ("str", "time_scheme"),
+        # DPLUR 变体：dp2（缺省，论文式 (22)）或 dp2m（式 (25)）
+        "implicit_variant": ("str", "implicit_variant"),
+        # DPLUR 残差：bdf2（缺省，纯 BDF2 固定点）或 cn（式 (24) 严格残差，与 dp2m 的 Δt/2 对角匹配）
+        "implicit_residual": ("str", "implicit_residual"),
+        # DPLUR 参数：每次内迭代的松弛次数、每个物理步最多内迭代次数、收敛容差（式 (26)）
+        "m_max": ("int", "m_max"),
+        "p_max": ("int", "p_max"),
+        "eps": ("number", "eps"),
     },
     "case": {
         "name": ("str", "case"),
@@ -443,6 +462,42 @@ def _semantic_checks(values: dict[str, Any], sources: dict[str, str],
             sources, "precision_plan",
             f"numerics.precision_plan does not support {values['precision_plan']!r}; "
             f"options: {PRECISION_PLANS}"))
+    if "time_scheme" in values and values["time_scheme"] not in TIME_SCHEMES:
+        raise ConfigError(blame(
+            sources, "time_scheme",
+            f"time.scheme does not support {values['time_scheme']!r}; options: {TIME_SCHEMES}"))
+    if "implicit_variant" in values and values["implicit_variant"] not in IMPLICIT_VARIANTS:
+        raise ConfigError(blame(
+            sources, "implicit_variant",
+            f"time.implicit_variant does not support {values['implicit_variant']!r}; "
+            f"options: {IMPLICIT_VARIANTS}"))
+    if "implicit_residual" in values and values["implicit_residual"] not in IMPLICIT_RESIDUALS:
+        raise ConfigError(blame(
+            sources, "implicit_residual",
+            f"time.implicit_residual does not support {values['implicit_residual']!r}; "
+            f"options: {IMPLICIT_RESIDUALS}"))
+    if "eps" in values and not (values["eps"] > 0.0):
+        raise ConfigError(blame(
+            sources, "eps", f"time.eps must be a positive number, got {values['eps']:g}"))
+    if values.get("time_scheme") == "dplur":
+        if values.get("precision_plan") == "two-float":
+            raise ConfigError(blame(
+                sources, "precision_plan",
+                "time.scheme=dplur keeps a single FP32 state; numerics.precision_plan=\"two-float\" "
+                "is not supported (omit it or use \"fp32-exact-coeff\")"))
+        if values.get("turbulence") in ("sa", "sst"):
+            raise ConfigError(blame(
+                sources, "turbulence",
+                f"time.scheme=dplur supports only the five Euler equations; turbulence="
+                f"{values['turbulence']!r} adds transport equations and is not supported yet"))
+        if values.get("boundary_inflow") == "digital_filter":
+            raise ConfigError(blame(
+                sources, "boundary_inflow",
+                "time.scheme=dplur does not support boundary.inflow=\"digital_filter\" yet"))
+        if values.get("specificboundary"):
+            raise ConfigError(blame(
+                sources, "specificboundary",
+                "time.scheme=dplur does not support a special boundary script yet"))
 
     fmt = values.get("mesh_format")
     if fmt is not None and fmt not in MESH_FORMATS:

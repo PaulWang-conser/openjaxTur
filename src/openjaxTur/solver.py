@@ -1,4 +1,4 @@
-"""求解器：无粘右端项、CFL 时间步长与三阶 Runge–Kutta 时间推进。
+"""求解器：无粘右端项、CFL 时间步长、三阶 Runge–Kutta 与 DPLUR/DP2M 隐式推进数学核。
 
 无粘部分基于守恒量、Steger–Warming 通量分裂和可选重构格式，支持直角网格
 以及由 ``mesh.py`` 提供的曲线坐标度量；粘性项由 ``viscous.py`` 单独组装。
@@ -20,7 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import config, twofloat
-from .boundary import (INFLOW, LAP, NONREFLECTING, NVARS, OUTFLOW, PERIODIC, WALL, fill_faces,
+from .boundary import (FARFIELD, HALO_COPY, HALO_PERIODIC, HALO_ZERO, INFLOW, LAP, NONREFLECTING,
+                       NVARS, OUTFLOW, PERIODIC, WALL, face_halo_mode, fill_faces,
                        fill_halos_i, fill_halos_j, fill_halos_k, fill_wall_j,
                        zero_nonperiodic_ghosts)
 from .fields import array_axis
@@ -496,3 +497,221 @@ def rk3_step(cons, dt, rhs_fn):
     ``multiblock.solve_step``。"""
     q3, _ = rk3_step_stages(cons, dt, rhs_fn)
     return q3
+
+
+# ==================== DPLUR / DP2M 隐式时间推进 ====================
+
+def flux_jacobian_vec(cons, delta, normal, gamma):
+    """法向无粘通量雅可比作用在增量上：``A(n)·δU``（解析式，不组装 5×5 矩阵）。
+
+    ``cons``、``delta`` 形状 (5, ...)（末尾几轴任意）；``normal`` 是法向向量三分量
+    ``(nx, ny, nz)``，可以是标量或与 ``cons`` 的末尾几轴同形的数组。曲线网格上法向取该
+    计算方向的余子式向量 ``(A1, A2, A3)``（已含面面积 ss），此时就是面积加权法向通量
+    ``F_n = (ρu_n, ρu·u_n + p n_x, ..., (ρE+p) u_n)`` 对守恒量的雅可比。热力学与
+    :func:`split_thermo` 同口径：``p = (γ-1)(ρE - ½ρ|u|²)``。
+    """
+    d, rhou, rhov, rhow, rhoE = cons
+    dd, dmx, dmy, dmz, dE = delta
+    nx, ny, nz = normal
+    safe_d = jnp.where(d > 0.0, d, 1.0)
+    u = rhou / safe_d
+    v = rhov / safe_d
+    w = rhow / safe_d
+    un = u * nx + v * ny + w * nz
+    du = (dmx - u * dd) / safe_d
+    dv = (dmy - v * dd) / safe_d
+    dw = (dmz - w * dd) / safe_d
+    dun = nx * du + ny * dv + nz * dw
+    vv2 = u * u + v * v + w * w
+    dp = (gamma - 1.0) * (dE - (u * dmx + v * dmy + w * dmz) + 0.5 * vv2 * dd)
+    p = (gamma - 1.0) * (rhoE - 0.5 * d * vv2)
+    return jnp.stack((
+        un * dd + d * dun,
+        un * dmx + rhou * dun + nx * dp,
+        un * dmy + rhov * dun + ny * dp,
+        un * dmz + rhow * dun + nz * dp,
+        un * (dE + dp) + (rhoE + p) * dun,
+    ))
+
+
+def _spatial_inner(grid):
+    """内区的空间切片（无变量轴），轴序 (k, j, i)。"""
+    return grid.inner()[1:]
+
+
+def _shifted_delta_slice(grid, axis, step):
+    """只有 1 层鬼胞的 δU 数组 (5, nk+2, nj+2, ni+2) 上，内区沿计算方向偏移 step 的切片。"""
+    extents = (grid.ni, grid.nj, grid.nk)          # 计算方向 (i, j, k) 的内点数
+    spatial = [slice(1, 1 + extents[2 - d]) for d in range(3)]
+    a = 2 - axis
+    spatial[a] = slice(1 + step, 1 + extents[axis] + step)
+    return (slice(None),) + tuple(spatial)
+
+
+def dplur_pad_delta(delta_inner, faces, grid):
+    """内区 δU (5, nk, nj, ni) → 只有 1 层鬼胞的 δU 数组，并填物理边界鬼层。
+
+    固定边界（壁面、远场、入口）的内区边界点和鬼层置 0（这些点的状态由 ``prepare`` 每次按
+    边界条件写入，扰动恒为 0）；周期面按节点/格心口径复制对侧内点；出口/无反射面按零梯度
+    复制边界点；入口保持 0。跨块接口的那一层由 1 层交换表（调用方）写入。
+    """
+    delta_inner = dplur_zero_fixed_inner(delta_inner, faces, grid)
+    full = jnp.zeros((5, grid.nk + 2, grid.nj + 2, grid.ni + 2), dtype=jnp.float32)
+    full = full.at[(slice(None), slice(1, 1 + grid.nk), slice(1, 1 + grid.nj),
+                    slice(1, 1 + grid.ni))].set(delta_inner)
+    for face in tuple(faces):
+        mode = face_halo_mode(face)
+        axis = int(face.axis)
+        n = (grid.ni, grid.nj, grid.nk)[axis]
+        low = face.side.endswith("-")
+        moved = jnp.moveaxis(full, 3 - axis, -1)
+        if mode == HALO_PERIODIC:
+            skip = bool(face.node_periodic) and n >= 2
+            if low:
+                moved = moved.at[..., 0].set(moved[..., 1 + (n - 2 if skip else n - 1)])
+            else:
+                moved = moved.at[..., n + 1].set(moved[..., 1 + (1 if skip else 0)])
+        elif mode == HALO_COPY:
+            if low:
+                moved = moved.at[..., 0].set(moved[..., 1])
+            else:
+                moved = moved.at[..., n + 1].set(moved[..., n])
+        elif mode == HALO_ZERO:
+            if low:
+                moved = moved.at[..., 0].set(0.0)
+            else:
+                moved = moved.at[..., n + 1].set(0.0)
+        full = jnp.moveaxis(moved, -1, 3 - axis)
+    return full
+
+
+def _face_inner_layer_compact(side, grid):
+    """一个面的内区边界点切片（无鬼胞的内区数组 (5, nk, nj, ni)）。"""
+    kz = slice(0, grid.nk)
+    jy = slice(0, grid.nj)
+    ix = slice(0, grid.ni)
+    if side == "i-":
+        return (slice(None), kz, jy, slice(0, 1))
+    if side == "i+":
+        return (slice(None), kz, jy, slice(grid.ni - 1, grid.ni))
+    if side == "j-":
+        return (slice(None), kz, slice(0, 1), ix)
+    if side == "j+":
+        return (slice(None), kz, slice(grid.nj - 1, grid.nj), ix)
+    if side == "k-":
+        return (slice(None), slice(0, 1), jy, ix)
+    if side == "k+":
+        return (slice(None), slice(grid.nk - 1, grid.nk), jy, ix)
+    raise ValueError(f"unknown face side: {side}")
+
+
+def dplur_zero_fixed_inner(delta, faces, grid):
+    """把固定边界（壁面、远场、入口）内区边界点上的 δU 置零。
+
+    松弛输出、收敛判据和 ``U^p + δU`` 都要求这些点的边界扰动严格为 0（边界值由
+    ``prepare`` 每次按边界条件写入）；补鬼胞前也先过一遍这个函数。
+    """
+    for face in tuple(faces):
+        if getattr(face, "kind", None) not in (WALL, FARFIELD, INFLOW):
+            continue
+        delta = delta.at[_face_inner_layer_compact(face.side, grid)].set(0.0)
+    return delta
+
+
+def dplur_pack(state, grid, gamma, metrics, dxs, axes, dt_eff, c0, phys, viscous=True,
+               mu_t=None):
+    """DPLUR 一次内迭代的对角预条件数据（内区切片，FP32）。
+
+    对角 ``D = c0 + Σ_α w_α Γ_{αv}``，``w_α = dt_eff |Ajac| / h_α``，
+    谱半径 ``Γ_{αv} = |u·A_α| + c|A_α| + (2γμ_eff/(Pr ρ)) |Ajac| |A_α|² / h_α``
+    （``viscous=False`` 时不含粘性项）。``mu_t`` 给出内区涡黏场时
+    ``μ_eff = μ + μ_t``（层流为 ``μ``）；Pr 用层流普朗特数（对含 μ_t 的热扩散仍是保守上界）。
+    ``dt_eff`` 在 DP2/首步 BDF1 取 dt、DP2M 取 dt/2；
+    ``c0`` 在 BDF2/DP2/DP2M 取 3/2、首步 BDF1 取 1。
+
+    返回 ``(inv_D, pack)``：``inv_D = 1/D``；``pack`` 是每个求解方向的
+    ``(A1, A2, A3, ½w_αΓ_{αv}, ½w_α)``，供 :func:`dplur_relax` 的邻点项使用。全部为内区数组。
+    """
+    spatial = _spatial_inner(grid)
+    q = state[(slice(None),) + spatial].astype(jnp.float32)
+    d, rhou, rhov, rhow, rhoE = q
+    safe_d = jnp.where(d > 0.0, d, 1.0)
+    u = rhou / safe_d
+    v = rhov / safe_d
+    w = rhow / safe_d
+    vv2 = u * u + v * v + w * w
+    p = (gamma - 1.0) * (rhoE - 0.5 * d * vv2)
+    c = jnp.sqrt(jnp.maximum(gamma * p / safe_d, 0.0))
+    if viscous:
+        temp = (rhoE - 0.5 * d * vv2) / (safe_d * phys.Cv)
+        temp_safe = jnp.where(temp > 0.0, temp, 0.0)
+        mu = phys.amu_C0 * temp_safe ** 1.5 / (phys.Tsb + temp_safe)
+        if mu_t is not None:
+            mu = mu + mu_t.astype(jnp.float32)
+    dt_eff = jnp.asarray(dt_eff, dtype=jnp.float32)
+    c0 = jnp.asarray(c0, dtype=jnp.float32)
+    jac = jnp.abs(metrics["Ajac"][spatial].astype(jnp.float32))
+    diag = c0 + jnp.zeros_like(d)
+    pack = []
+    for axis in axes:
+        keys = _COFACTORS[axis]
+        A1 = metrics[keys[0]][spatial].astype(jnp.float32)
+        A2 = metrics[keys[1]][spatial].astype(jnp.float32)
+        A3 = metrics[keys[2]][spatial].astype(jnp.float32)
+        ss2 = A1 * A1 + A2 * A2 + A3 * A3
+        ss = jnp.sqrt(ss2)
+        un = A1 * u + A2 * v + A3 * w
+        h = float(dxs[axis])
+        w_alpha = dt_eff * jac / h
+        gamma_v = jnp.abs(un) + c * ss
+        if viscous:
+            gamma_v = gamma_v + (2.0 * gamma * mu / (phys.Pr * safe_d)) * jac * ss2 / h
+        diag = diag + w_alpha * gamma_v
+        pack.append((A1, A2, A3, 0.5 * w_alpha * gamma_v, 0.5 * w_alpha))
+    return 1.0 / diag, tuple(pack)
+
+
+def dplur_residual(rhs, up, un, uprev, dt, first, residual="bdf2", rhs_n=None):
+    """DPLUR 内迭代残差（内区数组）。
+
+    ``rhs`` 是当前迭代状态 Up 的空间残差 ``L(Up)``（内区）；``up``/``un``/``uprev`` 是
+    Up、U^n、U^{n-1} 的内区守恒量。``first`` 非零表示首个物理步（BDF1）：
+    ``res = Δt L(Up) - (Up - U^n)``。否则为 BDF2/DP2M（论文式 (25)）：
+    ``res = Δt L(Up) - (3/2 Up - 2 U^n + 1/2 U^{n-1})``；``residual="cn"`` 时把
+    ``Δt L(Up)`` 换成 ``½Δt (L(U^n) + L(Up))``（论文式 (24) 的严格残差，``rhs_n=L(U^n)``）。
+    """
+    dt = jnp.asarray(dt, dtype=jnp.float32)
+    flux_term = dt * rhs
+    if residual == "cn":
+        flux_term = jnp.where(first > 0, flux_term, 0.5 * dt * (rhs_n + rhs))
+    bdf2 = 1.5 * up - 2.0 * un + 0.5 * uprev
+    bdf1 = up - un
+    return flux_term - jnp.where(first > 0, bdf1, bdf2)
+
+
+def dplur_relax(delta, res, state, pack, grid, gamma, axes):
+    """DPLUR 一次数据并行松弛（论文式 (22)/(25)）：返回内区新的 δU。
+
+    ``delta`` 是只有 1 层鬼胞的 δU 数组 (5, nk+2, nj+2, ni+2)，已填好物理边界与跨块鬼胞；
+    ``res`` 是残差（内区）；``state`` 是已准备的守恒量（含鬼胞，只取内区热力学）；
+    ``pack`` 是 :func:`dplur_pack` 的邻点系数包。
+
+    每个方向 α 的邻点项为 ``½ w_α [Γ_{αv}(δU_+ + δU_-) - (A_αδU_+ - A_αδU_-)]``
+    （``A_α^± = ½(A_α ± Γ_{αv} I)``），对角为 ``D``。
+    """
+    spatial = _spatial_inner(grid)
+    state_inner = state[(slice(None),) + spatial]
+    inv_D, axes_pack = pack
+    acc = res
+    for axis, (A1, A2, A3, half_wg, half_w) in zip(axes, axes_pack):
+        plus = delta[_shifted_delta_slice(grid, axis, 1)]
+        minus = delta[_shifted_delta_slice(grid, axis, -1)]
+        jac_plus = flux_jacobian_vec(state_inner, plus, (A1, A2, A3), gamma)
+        jac_minus = flux_jacobian_vec(state_inner, minus, (A1, A2, A3), gamma)
+        acc = acc + half_wg[None] * (plus + minus) - half_w[None] * (jac_plus - jac_minus)
+    return acc * inv_D[None]
+
+
+def dplur_error(delta_inner, rho0):
+    """DPLUR 收敛判据（论文式 (26)）：内区平均 ``|δρ| / ρ0``。"""
+    return jnp.mean(jnp.abs(delta_inner[0])) / rho0

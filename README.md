@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
+``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 or optional implicit DPLUR/DP2M time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
 
 **Version 1.1.0.** Current scope: CGNS meshes only (no built-in meshes; the example case generates its mesh with a script). Multi-block meshes automatically spread their blocks over all visible GPUs; single-zone meshes run on one device. See the [v1.1.0 release notes](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0) for the GPU-memory reductions in this release.
 
@@ -11,6 +11,7 @@ English | [中文](README.zh.md)
 - **Multi-block CGNS meshes**: one or several zones, 1-to-1 interfaces with synchronous ghost-cell exchange every RK stage, in-block periodic axes, and curvilinear metrics computed from the mesh coordinates.
 - **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage. On machines with several GPUs, blocks are assigned across the visible devices (keeping neighbours together and balancing load) and each block keeps its state and kernels on its own device.
 - **Broad scheme set**: inviscid `UP7`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
+- **Optional implicit time stepping**: `time.scheme="dplur"` enables BDF2/DP2M with data-parallel lower-upper relaxation (DPLUR) for large physical time steps; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled block by block, and checkpoints carry the `U^{n-1}` history for restart.
 - **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`.
 - **Turbulent inflow**: digital-filter inflow with a target profile, plus steady inflow profiles, isothermal walls, far-field and outflow boundaries.
 - **Accuracy on a fixed FP32 chain**: two state representations, `two-float` (default, hi/lo pair) and `fp32-exact-coeff`.
@@ -151,14 +152,26 @@ All keys are optional unless noted; a command-line flag overrides the JSON value
 | `boundary` | `wall_temperature` (required, > 0), `aoa`, `aoss` (degrees), `farfield_band` (bool), `inflow` (`profile` or `digital_filter`), `inflow_profile` (required when the mesh has a BCInflow face) |
 | `physics` | `Re`, `Ama`, `ref_t` (default 288.15 K), `pr` (0.7), `prt` (0.9), `turbulence`, `sst_tu`, `sst_nu_ratio`, `sa_nu_ratio` |
 | `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `viscous`, `vis_order` (`CD6`/`CD8`), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
-| `time` | `dt` (required), `end_time`, `restart`, `resetmean`, `restart_allow_mismatch` |
+| `time` | `dt` (required), `end_time`, `restart`, `resetmean`, `restart_allow_mismatch`, `scheme` (`rk3`/`dplur`), `implicit_variant` (`dp2m`/`dp2`), `implicit_residual` (`bdf2`/`cn`), `m_max`, `p_max`, `eps` |
 | `output` | `dir`, `kstep_show`, `kstep_save`, `kstep_check`, `rolling_plt` |
 | `statistics` | `istride`, `time_mean` |
 | `collection` | `N_coll`, `time_coll`, `stridecoll`, `slices` |
 | `digitalfilter` | `target`, `seed`, `temperature`, `u0`, `period`, `initial` |
 | `parallel` | multi-block meshes only: `gpus` (visible-device indices, default all visible), `assign` (`"auto"`, a list of device indices in zone order, or a `{zone: index}` object) |
 
-Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--kstep-show`, `--kstep-save`, `--kstep-check`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
+Useful command-line options: `--config`, `--mesh`, `--cgns-zone`, `--dt`, `--end-time`, `--scheme`, `--time-scheme`, `--implicit-variant`, `--implicit-residual`, `--m-max`, `--p-max`, `--eps`, `--Re`, `--Ama`, `--ref-t`, `--turbulence`, `--vis-order`, `--viscous`/`--no-viscous`, `--kstep-show`, `--kstep-save`, `--kstep-check`, `--restart`, `--out-dir`, `--rolling-plt`, `--geometry-fp64`. Run `python -m openjaxTur.main --help` for the full list.
+
+### Time integration: explicit SSP-RK3 and implicit DPLUR / DP2M
+
+The default is `time.scheme = "rk3"` (explicit SSP-RK3). `time.scheme = "dplur"` enables dual-time BDF2/DP2M with diagonal-preconditioned data-parallel lower-upper relaxation (DPLUR), aimed at compressible cases whose explicit step is limited by stiff acoustic or near-wall viscous scales; see [`docs/dplur-derivation.zh.md`](docs/dplur-derivation.zh.md) for the derivation and parameters.
+
+- Time discretization: `time.implicit_variant = "dp2"` (default, Eq. (22), diagonal and residual both use `dt`; the inner iteration is more stable at large steps) or `"dp2m"` (Eq. (25), diagonal `dt/2` with residual `dt*L(U^p)`; suited to small/moderate CFL or to `time.implicit_residual = "cn"`); `time.implicit_residual = "bdf2"` (default, pure-BDF2 fixed point) or `"cn"` (strict Eq. (24) residual). The first physical step, a restart without history, or the first step after a mesh/physics migration uses first-order backward Euler (BDF1). Measured: `dp2m + bdf2` stalls without converging on a coarse viscous grid at CFL about 0.9, while `dp2 + bdf2` and `dp2m + cn` converge; if `runtime error (implicit solver)` appears, switch to the default `dp2` or adjust `eps`.
+- Inner iteration: at most `time.p_max` (default 20) inner iterations per physical step; each does one spatial residual plus `time.m_max` (default 4) data-parallel relaxations without recomputing fluxes. Convergence is `mean(|delta rho|)/rho0 <= time.eps` (default `1e-5`; the paper recommends `1e-6`). Reaching `p_max` without convergence raises `runtime error (implicit solver)`.
+- Step size: `time.dt` is still a required fixed step; the convective CFL numbers are reported at startup as before, but the explicit stability limit no longer applies.
+- State and precision: DPLUR keeps both the state and `delta U` in a single FP32 (`fp32-exact-coeff`); selecting `time.scheme="dplur"` switches to that plan automatically, and an explicit `numerics.precision_plan="two-float"` is rejected.
+- Execution: single-zone meshes compile the whole step into one jit (`lax.while_loop` for the inner iteration, `lax.fori_loop` for the relaxations); multi-block meshes are scheduled block by block on the host, and only one ghost layer of `delta U` is exchanged across interfaces (the `delta U` buffer carries a single ghost layer), while the viscous flux `Ev` keeps its full-layer exchange.
+- Checkpoints and restart: DPLUR runs store one extra `_hist{block}` array per block (interior conservative state of the previous physical step, float32); a restart restores `U^{n-1}` from it and continues with BDF2. Restarting a DPLUR run from an RK3 checkpoint has no usable history: the run notes it and starts with BDF1.
+- Current limits: five Euler variables only (transport-equation models `sa`/`sst` are rejected; `bl`/`les-*` work, with the diagonal preconditioner using `mu_eff = mu + mu_t`, where the eddy viscosity is returned by the same `viscous_fluxes` call); the digital-filter inlet, special boundary scripts and library boundary callbacks are not supported. The spatial discretization and viscous terms are identical to RK3, including the hybrid scheme and curvilinear metrics.
 
 ## Mesh and boundary conventions
 
@@ -226,7 +239,7 @@ The same mechanism is also available as a named script under `src/openjaxTur/spe
 
 ## Output files
 
-- `<prefix>-istep-XXXXXXXX.npz`: checkpoint with primitive variables (rho, u, v, w, T) of every block plus metadata; used by `--restart` / `time.restart`.
+- `<prefix>-istep-XXXXXXXX.npz`: checkpoint with primitive variables (rho, u, v, w, T) of every block plus metadata; used by `--restart` / `time.restart`; a `time.scheme="dplur"` run also stores the previous-step conservative state `_hist{block}` (interior, float32).
 - `<prefix>-bad-istep-XXXXXXXX.npz`: snapshot saved when the per-step state check (T<=0 / rho<=0 / non-finite) trips; same layout as a checkpoint (incl. `_loN`, `_mu_tN`), not counted as a normal checkpoint.
 - `<prefix>_FILEm.npz`: time-averaged field, written on save steps once statistics have samples.
 - `<prefix>-slice-<kind>.bin/.json`: collected slices when `collection` is configured.
@@ -255,7 +268,7 @@ src/openjaxTur/        solver package
   multiblock.py        topology, block assembly, ghost exchange, RK stage orchestration
   device_assign.py     topology-aware block-to-device assignment
   boundary.py          boundary conditions and ghost-layer filling
-  solver.py            inviscid RHS, SSP-RK3, CFL report
+  solver.py            inviscid RHS, SSP-RK3, DPLUR/DP2M math kernels, CFL report
   viscous.py           viscous fluxes and divergence
   schemes.py           reconstruction schemes, hybrid switching, split thermodynamics
   fluxsplit.py         flux splitting (Steger-Warming, Roe, HLLC, AUSMPW)

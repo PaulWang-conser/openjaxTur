@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-`openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
+`openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 或可选的隐式 DPLUR/DP2M 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
 **V1.1.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。本版本的 GPU 显存优化见 [v1.1.0 发布说明](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0)。
 
@@ -11,6 +11,7 @@
 - **多块 CGNS 网格**：支持单 zone 或多 zone，zone 之间 1 对 1 接口在每个 RK 阶段同步交换鬼胞，支持块内周期轴，曲线坐标度量由网格坐标自动计算。
 - **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按拓扑邻接与负载均衡自动分到可见设备，每块的状态和核函数都留在自己的设备上。
 - **格式丰富**：无粘 `UP7`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
+- **可选隐式时间推进**：`time.scheme="dplur"` 启用 BDF2/DP2M + 对角预条件数据并行松弛（DPLUR），支持大物理步长；单块整步 jit、多块宿主逐段调度，检查点保存 `U^{n-1}` 历史供续算。
 - **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`。
 - **湍流入口**：数字滤波入口（配合目标剖面），以及定常入口剖面、等温壁、远场与出口边界。
 - **固定 FP32 求解链上的精度**：两种状态表示，`two-float`（默认，hi/lo pair）与 `fp32-exact-coeff`。
@@ -151,14 +152,26 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `boundary` | `wall_temperature`（必填，> 0）、`aoa`、`aoss`（度）、`farfield_band`（布尔）、`inflow`（`profile` 或 `digital_filter`）、`inflow_profile`（网格有 BCInflow 面时必填） |
 | `physics` | `Re`、`Ama`、`ref_t`（默认 288.15 K）、`pr`（0.7）、`prt`（0.9）、`turbulence`、`sst_tu`、`sst_nu_ratio`、`sa_nu_ratio` |
 | `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
-| `time` | `dt`（必填）、`end_time`、`restart`、`resetmean`、`restart_allow_mismatch` |
+| `time` | `dt`（必填）、`end_time`、`restart`、`resetmean`、`restart_allow_mismatch`、`scheme`（`rk3`/`dplur`）、`implicit_variant`（`dp2m`/`dp2`）、`implicit_residual`（`bdf2`/`cn`）、`m_max`、`p_max`、`eps` |
 | `output` | `dir`、`kstep_show`、`kstep_save`、`kstep_check`、`rolling_plt` |
 | `statistics` | `istride`、`time_mean` |
 | `collection` | `N_coll`、`time_coll`、`stridecoll`、`slices` |
 | `digitalfilter` | `target`、`seed`、`temperature`、`u0`、`period`、`initial` |
 | `parallel` | 仅多块网格：`gpus`（可见设备下标，缺省全部可见设备）、`assign`（`"auto"`、按 zone 顺序的设备下标列表，或块名到下标的对象） |
 
-常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--kstep-show`、`--kstep-save`、`--kstep-check`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
+常用命令行选项：`--config`、`--mesh`、`--cgns-zone`、`--dt`、`--end-time`、`--scheme`、`--time-scheme`、`--implicit-variant`、`--implicit-residual`、`--m-max`、`--p-max`、`--eps`、`--Re`、`--Ama`、`--ref-t`、`--turbulence`、`--vis-order`、`--viscous`/`--no-viscous`、`--kstep-show`、`--kstep-save`、`--kstep-check`、`--restart`、`--out-dir`、`--rolling-plt`、`--geometry-fp64`。完整列表见 `python -m openjaxTur.main --help`。
+
+### 时间推进：显式 SSP-RK3 与隐式 DPLUR / DP2M
+
+默认 `time.scheme = "rk3"`（显式 SSP-RK3）。可选 `time.scheme = "dplur"` 启用双时间步 BDF2/DP2M + 对角预条件数据并行松弛（DPLUR）隐式推进，适合近壁粘性/声速刚性大、显式步长受稳定性限制的可压缩算例；推导与参数见 [`docs/dplur-derivation.zh.md`](docs/dplur-derivation.zh.md)。
+
+- 隐式离散：`time.implicit_variant = "dp2"`（默认，论文式 (22)，对角与残差同为 `Δt`，大步长下内迭代更稳）或 `"dp2m"`（式 (25)，对角 `Δt/2`、残差 `Δt·L(U^p)`，适合中小 CFL 或配 `time.implicit_residual = "cn"`）；`time.implicit_residual = "bdf2"`（默认，固定点纯 BDF2）或 `"cn"`（式 (24) 的严格残差）。首个物理步、续算缺历史或网格/物性迁移后首步用一阶后向 Euler（BDF1）。实测：`dp2m + bdf2` 在 CFL≈0.9 的粗网格粘性算例上内迭代会停滞不收敛，`dp2 + bdf2` 与 `dp2m + cn` 稳定收敛；遇到 `runtime error (implicit solver)` 时可换默认 `dp2` 或收紧/放宽 `eps`。
+- 内迭代：每个物理步最多 `time.p_max`（默认 20）次内迭代，每次 1 次空间残差 + `time.m_max`（默认 4）次数据并行松弛（不重算通量）；收敛判据 `mean(|δρ|)/ρ0 ≤ time.eps`（默认 `1e-5`，论文推荐 `1e-6`）。达到 `p_max` 仍未收敛报 `runtime error (implicit solver)`。
+- 步长：`time.dt` 仍为必填固定步长；启动时照常报告对流 CFL 数，但不再受显式稳定域限制。
+- 状态与精度：DPLUR 的状态与 δU 都用单 FP32（`fp32-exact-coeff`）；指定 `time.scheme="dplur"` 时自动切到该档，显式写 `numerics.precision_plan="two-float"` 会被拒绝。
+- 计算路径：单块网格整步编成一个 jit（`lax.while_loop` 跑内迭代、`lax.fori_loop` 跑松弛）；多块网格按块在宿主端逐段调度，接口上 δU 只交换 1 层鬼胞（δU 缓冲只有 1 层鬼胞），粘性通量 `Ev` 仍走整层交换。
+- 检查点与续算：DPLUR 运行的检查点额外保存每块上一物理步守恒量 `_hist{块号}`（内区，float32）；续算从它恢复 `U^{n-1}` 接着走 BDF2。从 RK3 检查点续算到 DPLUR 时没有可用历史，会提示并从 BDF1 起步。
+- 当前限制：只支持 5 个 Euler 守恒量（拒绝带输运方程的 `sa`/`sst`；`bl`/`les-*` 可用，对角预条件用 `μ_eff = μ + μ_t`，涡黏由 `viscous_fluxes` 同一次计算顺带返回）；不支持数字滤波入口、特殊边界脚本和库边界回调。空间格式与粘性项口径与 RK3 完全相同（包括混合格式与曲线度量）。
 
 ## 网格与边界约定
 
@@ -226,7 +239,7 @@ final = oj.run(case, boundary=blow_suction)
 
 ## 输出文件
 
-- `<前缀>-istep-XXXXXXXX.npz`：检查点，含每块原始变量（rho、u、v、w、T）和元数据，`--restart` / `time.restart` 使用。
+- `<前缀>-istep-XXXXXXXX.npz`：检查点，含每块原始变量（rho、u、v、w、T）和元数据，`--restart` / `time.restart` 使用；`time.scheme="dplur"` 时另含每块上一物理步守恒量 `_hist{块号}`（内区 float32）。
 - `<前缀>-bad-istep-XXXXXXXX.npz`：每步物性检查（T≤0 / rho≤0 / 非有限）触发时的现场快照，格式同检查点（含 `_loN`、`_mu_tN`），不占正常检查点序号。
 - `<前缀>_FILEm.npz`：时间平均场，统计有样本后在存盘步写出。
 - `<前缀>-slice-<种类号>.bin` + `.json`：配置了 `collection` 时的切片数据与索引（裸二进制追加，`np.memmap` 读取）。
@@ -255,7 +268,7 @@ src/openjaxTur/        求解器包
   multiblock.py        拓扑、块装配、鬼胞交换、RK 阶段编排
   device_assign.py     按拓扑邻接与负载的块到设备分配
   boundary.py          边界条件与鬼层填充
-  solver.py            无粘右端项、SSP-RK3、CFL 报告
+  solver.py            无粘右端项、SSP-RK3、DPLUR/DP2M 数学核、CFL 报告
   viscous.py           粘性通量与散度
   schemes.py           重构格式、混合切换、分裂热力学
   fluxsplit.py         通量分裂（Steger-Warming、Roe、HLLC、AUSMPW）

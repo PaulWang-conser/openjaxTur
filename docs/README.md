@@ -12,3 +12,4 @@ time step, hybrid scheme) are described at the top of the corresponding modules:
 - `src/openjaxTur/multiblock.py` — multi-block topology, exchange and orchestration
 - `src/openjaxTur/io.py` — checkpoint format and restart validation
 - `src/openjaxTur/digitalfilter.py` — digital-filter turbulent inflow
+- `docs/dplur-derivation.zh.md` — DPLUR/DP2M implicit time stepping: derivation, pseudo-time iteration and comparison with SSP-RK3

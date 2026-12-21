@@ -23,9 +23,10 @@
   （``b00`` 这种写法算重复的块号）。
 - 按需才有：``_mean{块号}``（时间平均的累加和，键名同样从 ``_mean0`` 起连续）、``_comp{块号}``
   （FP32 补偿项，float32）、``_df_`` 开头的三个数组（数字滤波入口的状态）、``_tur{块号}`` 和
-  ``_mu_t{块号}``（湍流模型的运输量和涡黏，见下）。``_mean``、``_comp``、``_tur``、``_mu_t`` 前缀的键
-  都归各自的读取函数管（:func:`load_mean`、:func:`load_comp`、:func:`turbulence_arrays`），主场读取把
-  它们排除在外。
+  ``_mu_t{块号}``（湍流模型的运输量和涡黏，见下）、``_hist{块号}``（DPLUR 的上一物理步内区守恒量，
+  float32，:func:`load_hist` 读取）。``_mean``、``_comp``、``_tur``、``_mu_t``、``_hist`` 前缀的键
+  都归各自的读取函数管（:func:`load_mean`、:func:`load_comp`、:func:`turbulence_arrays`、
+  :func:`load_hist`），主场读取把它们排除在外。
 - 湍流：用了湍流模型时 ``_meta.turbulence`` 记一节
   ``{"model": 模型名, "transport": [运输量的名字, …]}``；``b{块号}`` **仍然是 5 行原始量**（ρ、u、v、w、T），
   运输量另存 ``_tur{块号}``（``len(transport)`` 行，守恒形式，与状态同一口径），涡黏另存
@@ -299,6 +300,10 @@ _LO_KEY = re.compile(r"_lo(\d+)")
 #: 补偿项键的前缀：带这个前缀的键都算补偿项（``_compX`` 这种连块号都不是的也算，:func:`load_comp`
 #: 读的时候照样报；主场读取 :func:`load_checkpoint` 把这一组键排除在外）
 _LO_PREFIX = "_lo"
+#: 检查点里 DPLUR 的上一物理步守恒量 U^{n-1}：每块一个内区数组 (5, nk, nj, ni)，
+#: 名字是 ``_hist`` 加块号；只在 ``time.scheme=dplur`` 的运行里写。
+_HIST_KEY = re.compile(r"_hist(\d+)")
+_HIST_PREFIX = "_hist"
 #: 检查点里湍流模型的运输量（SA 的 rho*nu_tilde、SST 的 rho*k/rho*omega）：每块一个内区数组，
 #: 行数跟着模型，名字是 ``_tur`` 加块号。``_meta.turbulence`` 记模型名和行名，读回时对得上才收。
 _TUR_KEY = re.compile(r"_tur(\d+)")
@@ -406,6 +411,52 @@ def load_lo(path):
                 f"{path}: the pair low part {name} is {array.dtype}, this build reads float32")
         if not np.isfinite(array).all():
             raise CheckpointError(f"{path}: the pair low part {name} holds non-finite values")
+        arrays.append(array)
+    return arrays
+
+
+def load_hist(path):
+    """检查点里 DPLUR 的上一物理步守恒量 U^{n-1}：按块号排的各个内区数组。
+
+    没有这一项（RK3 写的、或加这一项以前写的）返回 ``None``。键名必须是 ``_hist0``、
+    ``_hist1``…… 连续无缺号；每个数组形状 (5, nk, nj, ni)、float32 或 float64 且全部有限。
+    读盘和解码出的错包成带路径的 ``CheckpointError``。
+    """
+    try:
+        with np.load(path) as data:
+            files = list(data.files)
+            _refuse_repeats(path, files)
+            names = [name for name in files if name.startswith(_HIST_PREFIX)]
+            if not names:
+                return None
+            found = [(name, data[name]) for name in names]
+    except CheckpointError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, EOFError,
+            zipfile.BadZipFile) as exc:      # BadZipFile：写到一半中断的文件
+        raise CheckpointError(f"{path} cannot be read: {type(exc).__name__}: {exc}") from exc
+
+    def refuse():
+        raise CheckpointError(
+            f"{path} holds the DPLUR history {sorted(names)}: the block numbers must be "
+            "_hist0, _hist1, ... without gaps or repeats")
+
+    if any(not _HIST_KEY.fullmatch(name) for name in names):
+        refuse()
+    arrays = []
+    for index, (name, array) in enumerate(
+            sorted(found, key=lambda item: int(item[0][len(_HIST_PREFIX):]))):
+        if name != f"_hist{index}":
+            refuse()
+        if array.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise CheckpointError(
+                f"{path}: the DPLUR history {name} is {array.dtype}, expected float32 or float64")
+        if array.ndim != 4 or array.shape[0] != 5:
+            raise CheckpointError(
+                f"{path}: the DPLUR history {name} has shape {array.shape}, expected "
+                "(5, nk, nj, ni)")
+        if not np.isfinite(array).all():
+            raise CheckpointError(f"{path}: the DPLUR history {name} holds non-finite values")
         arrays.append(array)
     return arrays
 
@@ -734,7 +785,8 @@ def load_checkpoint(path, phys=None, inner=None):
             keys = [name for name in files
                     if name not in ("_meta", "_blocks") and not name.startswith(_MEAN_PREFIX)
                     and not _DF_KEY.fullmatch(name) and not name.startswith(_LO_PREFIX)
-                    and not name.startswith(_TUR_PREFIX) and not name.startswith(_MU_T_PREFIX)]
+                    and not name.startswith(_TUR_PREFIX) and not name.startswith(_MU_T_PREFIX)
+                    and not name.startswith(_HIST_PREFIX)]
             if keys and all(_BLOCK_KEY.fullmatch(name) for name in keys):
                 order = sorted(keys, key=lambda name: int(name[1:]))
                 if order != [f"b{index}" for index in range(len(order))]:
@@ -1206,7 +1258,8 @@ def checkpoint_meta(args, params, t, step, dt, viscous, mesh, ni=None, identity=
     from . import config
     meta = {"format_version": CHECKPOINT_FORMAT_VERSION,
             "t": t, "step": step, "dt": dt, "case": args.case,
-            "scheme": args.scheme, "gamma": params.gamma, "Re": params.Re,
+            "scheme": args.scheme, "time_scheme": getattr(args, "time_scheme", "rk3"),
+            "gamma": params.gamma, "Re": params.Re,
             "Ama": params.Ama, "Ref_T": params.Ref_T, "Pr": params.Pr,
             "viscous": bool(viscous), "vis_order": args.vis_order,
             "precision": config.precision_name(), "precision_plan": config.precision_plan(),

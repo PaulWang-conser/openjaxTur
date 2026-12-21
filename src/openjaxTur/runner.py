@@ -367,6 +367,43 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
                 getattr(args, "digitalfilter_initial", 0.0),
                 where=f"block {blk.name}", case=args.case)}
             started = replace(started, cons=cons)
+    # DPLUR 的历史 U^{n-1}：从头算从零起、首步 BDF1；续算从检查点 _hist 恢复、接着 BDF2。
+    if started.dplur:
+        hist = None
+        dplur_first = 1
+        if getattr(args, "restart", None):
+            try:
+                hist_arrays = io.load_hist(args.restart)
+            except io.CheckpointError as exc:
+                raise SetupError(f"cannot restart from the checkpoint: {exc}") from exc
+            if hist_arrays is not None and migrated:
+                print("note: the mesh or physics changed since the restart checkpoint was written; "
+                      "its DPLUR history (U^{n-1}) is dropped and the first step uses BDF1")
+                hist_arrays = None
+            elif hist_arrays is None:
+                print("note: the restart checkpoint holds no DPLUR history (U^{n-1}); "
+                      "the first step after the restart uses BDF1")
+            if hist_arrays is not None:
+                if len(hist_arrays) != len(started.blocks):
+                    raise SetupError(
+                        "cannot restart from the checkpoint: it holds the DPLUR history of "
+                        f"{len(hist_arrays)} block(s), this run has {len(started.blocks)}")
+                for block, array in zip(started.blocks, hist_arrays):
+                    shape = (5, block.grid.nk, block.grid.nj, block.grid.ni)
+                    if tuple(np.shape(array)) != shape:
+                        raise SetupError(
+                            "cannot restart from the checkpoint: the DPLUR history of block "
+                            f"{block.name} has shape {tuple(np.shape(array))}, this run's "
+                            f"interior is {shape}")
+                hist = {block.name: multiblock._put_state(
+                    np.asarray(array, dtype=np.float32), block.device)
+                    for block, array in zip(started.blocks, hist_arrays)}
+                dplur_first = 0
+        if hist is None:
+            hist = {block.name: multiblock._put_state(
+                np.zeros((5, block.grid.nk, block.grid.nj, block.grid.ni), dtype=np.float32),
+                block.device) for block in started.blocks}
+        started = replace(started, hist=hist, dplur_first=dplur_first)
     paired = config.mode() == config.MODE_TWO_FLOAT
     # 状态一律按 FP32 存（两种模式都是）；two-float 另带一份 lo（pair 的低位）
     cons = {block.name: multiblock._put_state(cons[block.name], block.device)
@@ -412,7 +449,9 @@ def start(case: Case, *, boundary=None, source=None) -> StartedRun:
     _report_cfl(cons, started.blocks, started.params, args.dt)
     compile_started = time.time()
     _warm_up(started.step_once, cons, args.dt, args, t, started.where, inlet=started.inlet,
-             lo=lo, blocks=started.blocks, aot=started.aot_compile)
+             lo=lo, blocks=started.blocks, aot=started.aot_compile,
+             hist=started.hist if started.dplur else None,
+             first=started.dplur_first)
     # 所有编译都在预热那一步完成（见 _warm_up）：它花的时间就是编译耗时，打出来
     print(f"compile-time={time.time() - compile_started:.2f}s")
     return replace(started, cons=cons, t=t, step=step, lo=lo,
@@ -464,7 +503,40 @@ def _scheme_text(args) -> str:
     return text
 
 
-def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=None, aot=None):
+def _check_dplur_args(args, built, kernels):
+    """time.scheme=dplur 的适用范围检查（命令行与库接口共用）。"""
+    sources = getattr(args, "config_sources", None)
+
+    def stop(name, text):
+        raise SetupError(runtime_config.blame(sources, name, text))
+
+    model = getattr(args, "turbulence", "laminar") or "laminar"
+    if model in ("sa", "sst") or any(block.grid.nvars != 5 for block in built.blocks):
+        stop("turbulence",
+             f"time.scheme=dplur supports only the five Euler equations; turbulence={model!r} "
+             "adds transport equations and is not supported yet")
+    if any(getattr(block.execution, "digital", None) is not None for block in built.blocks):
+        stop("boundary_inflow",
+             "time.scheme=dplur does not support boundary.inflow=\"digital_filter\" yet")
+    if getattr(args, "specificboundary", None) or getattr(kernels, "has_callback", False):
+        stop("specificboundary",
+             "time.scheme=dplur does not support boundary callbacks or special boundary "
+             "scripts yet")
+    if config.mode() == config.MODE_TWO_FLOAT:
+        stop("precision_plan",
+             "time.scheme=dplur keeps a single FP32 state; numerics.precision_plan="
+             "\"two-float\" is not supported")
+    for name, minimum in (("m_max", 1), ("p_max", 1)):
+        value = getattr(args, name, None)
+        if value is None or value < minimum:
+            stop(name, f"time.{name} must be at least {minimum}, got {value!r}")
+    eps = getattr(args, "eps", None)
+    if eps is None or not (eps > 0.0):
+        stop("eps", f"time.eps must be a positive number, got {eps!r}")
+
+
+def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=None, aot=None,
+             hist=None, first=0):
     """进循环以前完成编译，编译出的错和第一步跑出来的错分得开。
 
     单块（``aot`` 给了）：整步 jit 用 ``lower().compile()`` 只编译、不执行，起点状态
@@ -490,6 +562,13 @@ def _warm_up(step_once, cons, dt, args, t, where, inlet=None, lo=None, blocks=No
             fresh = {name: jnp.array(q) for name, q in cons.items()}
         else:
             fresh = {block.name: cons[block.name] for block in blocks}
+        if hist is not None:
+            if blocks is None:
+                fresh_hist = {name: jnp.array(q) for name, q in hist.items()}
+            else:
+                fresh_hist = {block.name: hist[block.name] for block in blocks}
+            step_once(fresh, fresh_hist, dt, first)
+            return
         if lo is None:
             if inlet is None:
                 step_once(fresh, dt)
@@ -585,6 +664,16 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         kernels = multiblock.compile_blocks(built, setup.flux_scale, vis_order, args.scheme,
                                              getattr(args, "theta", HYBRID_THETAS),
                                              mu_t_fn=mu_t_fn, prt=prt, tur_rhs=tur_rhs)
+        dplur = None
+        if getattr(args, "time_scheme", "rk3") == "dplur":
+            _check_dplur_args(args, built, kernels)
+            dplur = multiblock.DplurKernels(
+                built, kernels,
+                variant=getattr(args, "implicit_variant", runtime_config.DEFAULT_IMPLICIT_VARIANT),
+                residual=getattr(args, "implicit_residual", "bdf2"),
+                m_max=getattr(args, "m_max", 4),
+                p_max=getattr(args, "p_max", 20),
+                eps=getattr(args, "eps", 1e-5))
     except mesh.CgnsError as exc:       # 交换表建完后的自检
         raise SetupError(f"the CGNS mesh failed validation: {exc}") from exc
     except runtime_config.ConfigError:
@@ -603,6 +692,9 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         f"case={args.case} blocks={len(built.blocks)}",
         f"{_scheme_text(args)} viscous={vis_order is not None} precision={config.precision_name()}",
         f"flux_scale={tuple(setup.flux_scale)}"]
+    if dplur is not None:
+        lines.append(f"time-scheme=dplur variant={dplur.variant} residual={dplur.residual} "
+                     f"m_max={dplur.m_max} p_max={dplur.p_max} eps={dplur.eps:g}")
     info = getattr(built, "parallel_info", None) or {}
     if any(block.device is not None for block in built.blocks):
         visible = jax.local_devices()
@@ -636,7 +728,29 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
 
     prepared_step_once = None
     aot_compile = None
-    if one_block:
+    if dplur is not None:
+        # DPLUR 隐式推进：单块整步 jit，多块宿主逐段调度；状态单 FP32，没有 two-float 低位
+        if one_block:
+            [block] = built.blocks
+            stepper = multiblock.whole_step_dplur(dplur)
+            cons0 = {block.name: block.cons0}
+
+            def step_once(q, hist, dt, first):
+                field, hist_new, converged, iters = stepper(
+                    q[block.name], hist[block.name], dt, first)
+                return {block.name: field}, {block.name: hist_new}, converged, iters
+
+            def aot_compile(cons, lo, dt, inlet):
+                shape = lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype)
+                hist0 = jax.ShapeDtypeStruct(
+                    (5, block.grid.nk, block.grid.nj, block.grid.ni), jnp.float32)
+                stepper.lower(shape(cons[block.name]), hist0, dt, 1).compile()
+        else:
+            cons0 = {block.name: block.cons0 for block in built.blocks}
+
+            def step_once(q, hist, dt, first):
+                return multiblock.dplur_step(dplur, q, hist, dt, first)
+    elif one_block:
         [block] = built.blocks
         stepper = multiblock.whole_step(kernels)
         # 起点直接用装配里的 cons0：整步 jit 会捐掉它，block.cons0 随后在 start() 里
@@ -695,4 +809,5 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         mesh_identity=io.mesh_identity(setup.topology.zones),
         effective_viscous=bool(args.viscous), where=f"blocks={len(built.blocks)}",
         digital=kernels.digital, mu_t_fn=kernels.mu_t_fns,
-        effective_vis_order=vis_order or 6, aot_compile=aot_compile)
+        effective_vis_order=vis_order or 6, aot_compile=aot_compile,
+        dplur=dplur is not None)
