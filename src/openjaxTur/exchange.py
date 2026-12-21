@@ -1,4 +1,4 @@
-"""Multi-block exchange tables and collinear audit helpers.
+"""Multi-block exchange tables, collinear audit helpers and the device-aware mover.
 
 Pure-move split from :mod:`multiblock`; the names are re-exported there.
 """
@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from .axes import side_axis
 from .boundary import LAP
+from .errors import SetupError
 from .mesh import CgnsError
 from .topology import Interface
 
@@ -233,3 +235,170 @@ def audit_collinear(tables, before, after) -> tuple[CollinearCandidates, ...]:
             written=after[it.zone][(slice(None),) + tuple(table.yielded_slots)],
             candidate=before[it.donor_zone][(slice(None),) + tuple(table.yielded_sources)]))
     return tuple(out)
+
+
+def _mover(devices, multi_device, plan, *, donate=False):
+    """把一组 (接收块号, 供体块号, 槽下标, 源下标) 编成一个函数：每条写入从供体的
+    快照读、往接收块写，返回新的各块状态。单设备时整轮编成一个 jit：接口多、块小时，
+    逐条在 jit 外做会被宿主开销压倒。
+
+    多设备时按设备合并：跨设备的每张源卡用一个 gather jit 一次取齐全部出口（同一对
+    源卡→目标卡的多条切口合并成一次连续传输），再在每张目标卡上用一个 apply jit
+    一次完成卡内接口与跨卡入口的写入。读的都仍是交换前的快照；一次性临时场（``Ev`` 与
+    混合格式 ``θ``）开启 ``donate=True`` 原地复用被写入的接收缓冲。"""
+    if not multi_device:
+        single_device = next((d for d in devices if d is not None), None)
+        if single_device is None:
+            plan = [(recv, give, jnp.asarray(slots), jnp.asarray(sources))
+                    for recv, give, slots, sources in plan]
+        else:
+            plan = [(recv, give,
+                     jax.device_put(np.ascontiguousarray(slots), single_device),
+                     jax.device_put(np.ascontiguousarray(sources), single_device))
+                    for recv, give, slots, sources in plan]
+        donate_argnums = (tuple(sorted({recv for recv, _, _, _ in plan}))
+                          if donate else ())
+
+        def move(*states):                     # 读的都是交换前的快照
+            out = list(states)
+            for recv, give, slots, sources in plan:
+                out[recv] = out[recv].at[(slice(None),) + tuple(slots)].set(
+                    states[give][(slice(None),) + tuple(sources)])
+            return tuple(out)
+        return jax.jit(move, donate_argnums=donate_argnums)
+    if any(device is None for device in devices):
+        raise SetupError("a multi-device block set has blocks without a device")
+    device_list = []
+    device_slot = {}
+    for device in devices:
+        key = (device.platform, device.id)
+        if key not in device_slot:
+            device_slot[key] = len(device_list)
+            device_list.append(device)
+    blocks_on = [[] for _ in device_list]
+    for number, device in enumerate(devices):
+        blocks_on[device_slot[(device.platform, device.id)]].append(number)
+
+    def rows_on(rows, device):
+        return tuple(jax.device_put(np.ascontiguousarray(row), device) for row in rows)
+
+    local_plan = [[] for _ in device_list]
+    cross = []                      # (收块号, 供块号, 目标卡, 源卡, 槽行, 源行, 点数)
+    for recv, give, slots, sources in plan:
+        dst, src = devices[recv], devices[give]
+        rdev = device_slot[(dst.platform, dst.id)]
+        gdev = device_slot[(src.platform, src.id)]
+        slot_rows = rows_on(slots, dst)
+        source_rows = rows_on(sources, src)
+        if rdev == gdev:
+            local_plan[rdev].append((recv, give, slot_rows, source_rows))
+        else:
+            length = int(np.asarray(sources[0]).shape[0])
+            cross.append((recv, give, rdev, gdev, slot_rows, source_rows, length))
+
+    packet_of = {}                  # cross 下标 → ((源卡, 目标卡), start, stop)
+    gather_jits = []
+    for gdev in range(len(device_list)):
+        numbers = [number for number, item in enumerate(cross) if item[3] == gdev]
+        if not numbers:
+            gather_jits.append(None)
+            continue
+        members = blocks_on[gdev]
+        pos = {block: place for place, block in enumerate(members)}
+        by_dst = {}
+        for number in numbers:
+            by_dst.setdefault(cross[number][2], []).append(number)
+        dst_devs = tuple(by_dst)
+        groups = []
+        for rdev, group in by_dst.items():
+            key = (gdev, rdev)
+            if len(group) == 1:
+                only = group[0]
+                packet_of[only] = (key, None, None)
+                groups.append(((pos[cross[only][1]], cross[only][5]),))
+            else:
+                offset = 0
+                entries = []
+                for number in group:
+                    length = cross[number][6]
+                    packet_of[number] = (key, offset, offset + length)
+                    offset += length
+                    entries.append((pos[cross[number][1]], cross[number][5]))
+                groups.append(tuple(entries))
+        groups = tuple(groups)
+
+        def gather_fn(*states, _groups=groups):
+            out = []
+            for group in _groups:
+                if len(group) == 1:
+                    place, source_rows = group[0]
+                    out.append(states[place][(slice(None),) + source_rows])
+                else:
+                    out.append(jnp.concatenate(
+                        [states[place][(slice(None),) + source_rows]
+                         for place, source_rows in group],
+                        axis=-1))
+            return tuple(out)
+        gather_jits.append((jax.jit(gather_fn), dst_devs))
+
+    apply_jits = []
+    for rdev in range(len(device_list)):
+        local_entries = local_plan[rdev]
+        cross_numbers = [number for number, item in enumerate(cross) if item[2] == rdev]
+        if not local_entries and not cross_numbers:
+            apply_jits.append(None)
+            continue
+        members = blocks_on[rdev]
+        pos = {block: place for place, block in enumerate(members)}
+        local_table = tuple((pos[recv], pos[give], slot_rows, source_rows)
+                            for recv, give, slot_rows, source_rows in local_entries)
+        in_keys = []
+        key_pos = {}
+        cross_list = []
+        for number in cross_numbers:
+            key, start, stop = packet_of[number]
+            if key not in key_pos:
+                key_pos[key] = len(in_keys)
+                in_keys.append(key)
+            cross_list.append((pos[cross[number][0]], cross[number][4],
+                               key_pos[key], start, stop))
+        cross_table = tuple(cross_list)
+        donate_argnums = (
+            tuple(sorted({recv for recv, _, _, _ in local_table}
+                         | {recv for recv, _, _, _, _ in cross_table}))
+            if donate else ())
+
+        def apply_fn(*args, _count=len(members), _local=local_table, _cross=cross_table):
+            states, incoming = args[:_count], args[_count:]
+            out = list(states)
+            for recv, give, slot_rows, source_rows in _local:
+                out[recv] = out[recv].at[(slice(None),) + slot_rows].set(
+                    states[give][(slice(None),) + source_rows])
+            for recv, slot_rows, pkt, start, stop in _cross:
+                value = incoming[pkt] if start is None else incoming[pkt][..., start:stop]
+                out[recv] = out[recv].at[(slice(None),) + slot_rows].set(value)
+            return tuple(out)
+        apply_jits.append((jax.jit(apply_fn, donate_argnums=donate_argnums),
+                           tuple(in_keys)))
+
+    def move(*states):                         # 读的都是交换前的快照
+        packets = {}
+        for gdev, item in enumerate(gather_jits):
+            if item is None:
+                continue
+            jit, dst_devs = item
+            parts = jit(*[states[block] for block in blocks_on[gdev]])
+            for rdev, part in zip(dst_devs, parts):
+                packets[(gdev, rdev)] = jax.device_put(part, device_list[rdev])
+        out = list(states)
+        for rdev, item in enumerate(apply_jits):
+            if item is None:
+                continue
+            jit, in_keys = item
+            args = ([states[block] for block in blocks_on[rdev]]
+                    + [packets[key] for key in in_keys])
+            updated = jit(*args)
+            for block, value in zip(blocks_on[rdev], updated):
+                out[block] = value
+        return tuple(out)
+    return move

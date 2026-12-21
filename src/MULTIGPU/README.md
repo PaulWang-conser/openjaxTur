@@ -29,7 +29,7 @@
     交换表，`slots`/`sources` 是 (3, N) 下标；守恒量、`Ev`、θ 共用。
   - `BlockKernels`（`multiblock.py:1600`）：按块编译的 `prepare`、`rhs`、`flux`、`rhs_flux`
     （默认关闭，`_FUSED_RHS = False`）、`divergence_sum`、`q1d/q2d/q3d`，以及跨全部块的
-    `swap`、`swap_ev`、`sync`、`theta_nodes`（`_plain_kernels` 里的 `mover`，`multiblock.py:2118`）。
+    `swap`、`swap_ev`、`sync`、`theta_nodes`（`exchange._mover`，原 `_plain_kernels` 里的 `mover`）。
   - `solve_step()`（`multiblock.py:2353`）：宿主端逐阶段调度：各块 prepare → 全块交换
     守恒量鬼胞 → 各块无粘 RHS / 粘性通量（默认走分开的 `rhs` + `flux`） → 全块交换 Ev →
     各块散度并累加 → 湍流/源项 → RK 组合。多块正式推进走这条宿主端路径（`lean=True`，
@@ -235,12 +235,10 @@ Ubuntu 24.04、WSL 内 `jax[cuda12] 0.12.1` 已完整安装、无外网。当前
 
 | 位置 | 作用 |
 |---|---|
-| `src/openjaxTur/multiblock.py:76` / `111` | `Interface` / `Topology` |
-| `src/openjaxTur/multiblock.py:512` / `1517` | `Exchange` / `exchange()` |
-| `src/openjaxTur/multiblock.py:1600` / `2353` / `2592` | `BlockKernels` / `solve_step` / `whole_step` |
-| `src/openjaxTur/multiblock.py:1871` / `1890` | `_device_metrics` / `_device_area` |
-| `src/openjaxTur/multiblock.py:1953` | `rhs_flux_kernel`（无粘 RHS + 粘性通量融合；默认关闭，`_FUSED_RHS`） |
-| `src/openjaxTur/multiblock.py:2118` | `mover`（守恒量 / Ev / θ / 同步交换） |
+| `src/openjaxTur/topology.py` | `Interface` / `Topology` |
+| `src/openjaxTur/exchange.py` | `Exchange` / `exchange()` / `_mover`（守恒量 / Ev / θ / 同步交换） |
+| `src/openjaxTur/kernels.py` | `BlockKernels` / `solve_step` / `whole_step` / `rhs_flux_kernel`（默认关闭，开关 `multiblock._FUSED_RHS`） |
+| `src/openjaxTur/blocks.py` | `Block` / `build_blocks` / `_device_metrics` / `_device_area` |
 | `src/openjaxTur/runner.py:447` / `535` | `_device_line` / `_start_multi` |
 | `src/openjaxTur/runner.py:235` | `_pair_multi`（two-float 多块步进） |
 | `src/openjaxTur/runtime_config.py:48` | `_SCHEMA`（配置字段定义） |
