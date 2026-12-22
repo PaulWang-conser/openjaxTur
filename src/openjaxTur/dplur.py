@@ -249,6 +249,47 @@ class DplurKernels:
         return du, mu_ts
 
 
+def _inlet_end(digital, inlet, dt):
+    """推进一次物理步的数字滤波入口，返回 (history, inlet_end, cold)。
+
+    BDF2/BDF1 的右端在 t^{n+1}，内迭代全程用终点入口状态的鬼层历史；没有数字滤波时
+    三项都是 None。inlet 的有无必须和 digital 对得上。
+    """
+    if digital is None:
+        if inlet is not None:
+            raise SetupError("an inlet state was given but this block set has no digital-filter "
+                             "block")
+        return None, None, None
+    if inlet is None:
+        raise SetupError("the DPLUR block set has a digital-filter inlet: pass its state")
+    middle, _, bad_mid = digitalfilter.advance_compiled(digital, inlet, dt / 2)
+    end, _, bad_end = digitalfilter.advance_compiled(digital, middle, dt / 2)
+    cold = (digitalfilter.temperature_count(bad_mid, bad_end)
+            if digital.temperature != 0.0 else None)
+    return end.history, end, cold
+
+
+def _prepare_states(dplur, states, history):
+    """逐块 prepare（数字滤波块带入口历史），有切口同步表时再做 sync。"""
+    out = [prepare(q, history) if number == dplur.digital_block else
+           (prepare(q) if prepare is not None else q)
+           for number, (prepare, q) in enumerate(zip(dplur.prepare, states))]
+    if dplur.sync is not None:
+        out = list(dplur.sync(*out))
+    return out
+
+
+def _cn_rhs_at_un(dplur, states, history, inners):
+    """CN 残差里的 L(U^n)：按 history（t^n）prepare、同步/交换后求一次残差。
+
+    返回各块内区残差的数组列表；只有数字滤波且 residual="cn" 时在步首调用。
+    """
+    before = _prepare_states(dplur, states, history)
+    before = list(dplur.swap(*before))
+    rhs, _ = dplur._rhs_full(before)
+    return [jnp.array(item[inner]) for item, inner in zip(rhs, inners)]
+
+
 def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first, inlet=None):
     """多块 DPLUR 一个物理步（宿主逐段调度，与单块 whole_step_dplur 同一批内核）。
 
@@ -266,40 +307,16 @@ def dplur_step(dplur: DplurKernels, cons: dict, hist: dict, dt, first, inlet=Non
     inners = [block.grid.inner() for block in blocks]
     sizes = [block.grid.nk * block.grid.nj * block.grid.ni for block in blocks]
     digital = dplur.digital
-    if digital is None:
-        if inlet is not None:
-            raise SetupError("an inlet state was given but this block set has no digital-filter "
-                             "block")
-        history = inlet_end = cold = None
-    else:
-        if inlet is None:
-            raise SetupError("the DPLUR block set has a digital-filter inlet: pass its state")
-        middle, _, bad_mid = digitalfilter.advance_compiled(digital, inlet, dt / 2)
-        end, _, bad_end = digitalfilter.advance_compiled(digital, middle, dt / 2)
-        inlet_end = end
-        cold = (digitalfilter.temperature_count(bad_mid, bad_end)
-                if digital.temperature != 0.0 else None)
-        history = end.history
-    states = [cons[name] for name in names]
-    states = [prepare(q, history) if number == dplur.digital_block else
-              (prepare(q) if prepare is not None else q)
-              for number, (prepare, q) in enumerate(zip(dplur.prepare, states))]
-    if dplur.sync is not None:
-        states = list(dplur.sync(*states))
+    history, inlet_end, cold = _inlet_end(digital, inlet, dt)
+    raw = [cons[name] for name in names]
+    states = _prepare_states(dplur, raw, history)
     states = list(dplur.swap(*states))
     un = [q[inner] for q, inner in zip(states, inners)]
     rhs_n_fixed = None
     if dplur.residual == "cn" and digital is not None:
         # CN 残差里的 L(U^n) 必须按 t^n 的入口历史准备原始状态算；内迭代的状态用
         # t^{n+1} 的 end.history 准备，两边的边界时刻不能混。
-        before = [cons[name] for name in names]
-        before = [prepare(q, inlet.history) if number == dplur.digital_block else
-                  (prepare(q) if prepare is not None else q)
-                  for number, (prepare, q) in enumerate(zip(dplur.prepare, before))]
-        before = list(dplur.swap(*before))
-        prev_rhs, _prev_mu = dplur._rhs_full(before)
-        rhs_n_fixed = [jnp.array(item[inner]) for item, inner in zip(prev_rhs, inners)]
-        del before, prev_rhs, _prev_mu
+        rhs_n_fixed = _cn_rhs_at_un(dplur, raw, inlet.history, inners)
     means = [float(fn(q)) for fn, q in zip(dplur.rho_mean, states)]
     rho0 = jnp.asarray(sum(m * n for m, n in zip(means, sizes)) / sum(sizes),
                        dtype=jnp.float32)
@@ -370,7 +387,6 @@ def whole_step_dplur(dplur: DplurKernels):
         raise SetupError("whole_step_dplur needs a single-block block set without interface sync")
     block = dplur.blocks[0]
     inner = block.grid.inner()
-    prepare = dplur.prepare[0]
     setup = dplur.setup[0]
     pad = dplur.pad[0]
     relax = dplur.relax[0]
@@ -389,26 +405,11 @@ def whole_step_dplur(dplur: DplurKernels):
         c0 = jnp.where(first_flag > 0, jnp.float32(1.0), jnp.float32(1.5))
         dt_eff = jnp.where(first_flag > 0, dt32, dt32 * half)
         rho0 = jnp.mean(un_inner[0])
-        if digital is None:
-            history = inlet_end = cold = None
-            state0 = prepare(cons) if prepare is not None else cons
-            rhs_n_fixed = None
-        else:
-            if inlet is None:
-                raise SetupError("the DPLUR run has a digital-filter inlet: pass its state")
-            middle, _, bad_mid = digitalfilter.advance_compiled(digital, inlet, dt / 2)
-            end, _, bad_end = digitalfilter.advance_compiled(digital, middle, dt / 2)
-            history = end.history
-            inlet_end = end
-            cold = (digitalfilter.temperature_count(bad_mid, bad_end)
-                    if digital.temperature != 0.0 else None)
-            state0 = prepare(cons, history) if prepare is not None else cons
-            rhs_n_fixed = None
-            if cn:
-                before = prepare(cons, inlet.history) if prepare is not None else cons
-                prev_rhs, _prev_mu = dplur._rhs_full([before])
-                rhs_n_fixed = jnp.array(prev_rhs[0][inner])
-                del before, prev_rhs, _prev_mu
+        history, inlet_end, cold = _inlet_end(digital, inlet, dt)
+        state0 = _prepare_states(dplur, [cons], history)[0]
+        rhs_n_fixed = None
+        if cn and digital is not None:
+            rhs_n_fixed = _cn_rhs_at_un(dplur, [cons], inlet.history, [inner])[0]
         if cn:
             carry = (state0, jnp.int32(0), jnp.bool_(False), jnp.int32(0),
                      jnp.zeros_like(hist) if rhs_n_fixed is None else rhs_n_fixed)
