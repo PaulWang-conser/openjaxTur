@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 or optional implicit DPLUR/DP2M time stepping, WENO / UP7 / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
+``openjaxTur`` is a JAX finite-difference solver for the compressible Navier–Stokes equations on structured CGNS meshes (single-zone or multi-zone). It solves the five conservative variables with explicit SSP-RK3 or optional implicit DPLUR/DP2M time stepping, WENO / UP7 / UD7L / hybrid reconstruction, viscous terms with CD6/CD8 derivatives, several turbulence and subgrid models, and a digital-filter turbulent inflow.
 
 **Version 1.1.0.** Current scope: CGNS meshes only (no built-in meshes; the example case generates its mesh with a script). Multi-block meshes automatically spread their blocks over all visible GPUs; single-zone meshes run on one device. See the [v1.1.0 release notes](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0) for the GPU-memory reductions in this release.
 
@@ -10,7 +10,7 @@ English | [中文](README.zh.md)
 
 - **Multi-block CGNS meshes**: one or several zones, 1-to-1 interfaces with synchronous ghost-cell exchange every RK stage, in-block periodic axes, and curvilinear metrics computed from the mesh coordinates.
 - **Runs on GPU through JAX**: all solver kernels are jitted; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled stage by stage. On machines with several GPUs, blocks are assigned across the visible devices (keeping neighbours together and balancing load) and each block keeps its state and kernels on its own device.
-- **Broad scheme set**: inviscid `UP7`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
+- **Broad scheme set**: inviscid `UP7`, `UD7L`, `NND2`, `MUSCL3`, `WENO5`, `WENO7`, `MPWENO5`, `MPWENO7` and the hybrid `hybrid-up7w7w5JAM`; viscous terms with CD6/CD8 derivatives; optional FP64 geometry.
 - **Optional implicit time stepping**: `time.scheme="dplur"` enables BDF2/DP2M with data-parallel lower-upper relaxation (DPLUR) for large physical time steps; single-zone meshes run as one whole-step jit, multi-block meshes are scheduled block by block, and checkpoints carry the `U^{n-1}` history for restart.
 - **Turbulence and SGS models**: `laminar` (and `dns`), `bl`, `les-sm`, `les-dsm`, `sa`, `sst`.
 - **Turbulent inflow**: digital-filter inflow with a target profile, plus steady inflow profiles, isothermal walls, far-field and outflow boundaries.
@@ -151,7 +151,7 @@ All keys are optional unless noted; a command-line flag overrides the JSON value
 | `mesh` | `format` (`cgns`), `file` (CGNS path, required) |
 | `boundary` | `wall_temperature` (required, > 0), `aoa`, `aoss` (degrees), `farfield_band` (bool), `inflow` (`profile` or `digital_filter`), `inflow_profile` (required when the mesh has a BCInflow face) |
 | `physics` | `Re`, `Ama`, `ref_t` (default 288.15 K), `pr` (0.7), `prt` (0.9), `turbulence`, `sst_tu`, `sst_nu_ratio`, `sa_nu_ratio` |
-| `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `viscous`, `vis_order` (`CD6`/`CD8`), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
+| `numerics` | `scheme`, `theta` (`[θ1, θ2]` for the hybrid scheme), `ud7l_diss` (UD7L dissipation, 0=8th-order central, 1=7th-order upwind, default 0.5), `viscous`, `vis_order` (`CD6`/`CD8`), `precision_plan` (`two-float`/`fp32-exact-coeff`), `geometry_fp64`, `compile_cache`, `compile_cache_dir` |
 | `time` | `dt` (required), `end_time`, `restart`, `resetmean`, `restart_allow_mismatch`, `scheme` (`rk3`/`dplur`), `implicit_variant` (`dp2m`/`dp2`), `implicit_residual` (`bdf2`/`cn`), `m_max`, `p_max`, `eps` |
 | `output` | `dir`, `kstep_show`, `kstep_save`, `kstep_check`, `rolling_plt` |
 | `statistics` | `istride`, `time_mean` |
@@ -175,6 +175,10 @@ The default is `time.scheme = "rk3"` (explicit SSP-RK3). `time.scheme = "dplur"`
 - Turbulence models: `laminar`/`dns`/`bl`/`les-sm`/`les-dsm`/`sa`/`sst` all work. The five Euler rows use `mu_eff = mu + mu_t` in the diagonal (the eddy viscosity comes from the same `viscous_fluxes` call). The `sa`/`sst` transport equations (one row rho*nu_tilde for SA, two rows rho*k and rho*omega for SST) are not folded into the coupled five-row Euler block: each transport row gets its own scalar diagonal preconditioner and scalar neighbour relaxation in the same inner iteration (block diagonal). Its residual is the true semi-discrete RHS (`tur_rhs(..., dt=None)`); the diagonal contains the convective spectral radius, the kinematic diffusivity `D_eff` (SA `(mu + rho*nu_tilde)/(sigma*rho)`, SST `(mu + sigma*mu_t)/rho`) and the Patankar slope of the destruction term (SA `2*Cw1*fw*nu_tilde/dw^2`, SST `beta*omega` / `beta*omega`), and wall layers with `dw <= 0` are not advanced. `mu_t` is refreshed from `U^p` every inner iteration; convergence requires both the density and every transport row's relative change to be at most `eps`.
 - Boundary callbacks and special boundary scripts: library `boundary(q, info)` callbacks and `specificboundary` scripts are supported. The callback still runs last in every `prepare` under its write mask; delta U is set to zero on all physical/in-block-periodic face boundary points of a callback block (an approximate Dirichlet linearization), and every `apply` re-runs `prepare` so the callback refreshes the boundary values. Multi-block steps sync shared cut layers (`sync`) after `prepare` and before the exchange, in the same order as RK3; without a callback there is no extra cost.
 - Current limits: none beyond the explicit `two-float` rejection above. The spatial discretization and viscous terms are identical to RK3, including the hybrid scheme and curvilinear metrics.
+
+### Low-dissipation upwind scheme UD7L
+
+`numerics.scheme = "UD7L"` blends the 7th-order upwind reconstruction (same stencil as `UP7`) with the 8th-order central reconstruction; the dissipation is set by the JSON key `numerics.ud7l_diss` (0 to 1, default 0.5; no CLI flag): `0` is the 8th-order central (CD8) scheme, `1` is the 7th-order upwind scheme (bitwise identical to `UP7`), and intermediate values keep 7th-order accuracy with lower dissipation. Boundary bands use the same generic WENO5 one-sided macros as `UP7`/WENO; other schemes ignore `ud7l_diss`, and the default scheme remains `WENO7`.
 
 ## Mesh and boundary conventions
 

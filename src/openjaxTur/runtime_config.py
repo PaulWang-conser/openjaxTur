@@ -21,7 +21,7 @@ from typing import Any, Mapping
 
 from .schemes import HYBRID_SCHEME
 
-SCHEMES = ("UP7", "NND2", "MUSCL3", "WENO5", "WENO7", "MPWENO5", "MPWENO7", HYBRID_SCHEME)
+SCHEMES = ("UP7", "UD7L", "NND2", "MUSCL3", "WENO5", "WENO7", "MPWENO5", "MPWENO7", HYBRID_SCHEME)
 VIS_ORDERS = ("CD6", "CD8")
 # 精度模式：整条求解链固定 FP32，两种状态模式：
 #   two-float        = 状态存 (hi, lo) pair，RK 组合用 pair 算术（缺省）
@@ -94,6 +94,8 @@ _SCHEMA = {
         # 三段式混合差分的两个阈值 [θ1, θ2]（V1.1）：只对 scheme="hybrid-up7w7w5JAM" 有用，
         # 其他格式下不生效；缺省是论文的 [0.02, 0.1]（见 schemes.HYBRID_THETAS）
         "theta": ("pair", "theta"),
+        # UD7L 的耗散系数（0 = 8 阶中心，1 = 7 阶迎风；缺省 0.5，只有 scheme="UD7L" 读）
+        "ud7l_diss": ("number", "ud7l_diss"),
         "vis_order": ("str", "vis_order"),
         "viscous": ("bool", "viscous"),
         # 精度模式：two-float（缺省）或 fp32-exact-coeff
@@ -452,6 +454,10 @@ def _semantic_checks(values: dict[str, Any], sources: dict[str, str],
         raise ConfigError(blame(
             sources, "scheme",
             f"numerics.scheme does not support {values['scheme']!r}; options: {SCHEMES}"))
+    if "ud7l_diss" in values and not (0.0 <= values["ud7l_diss"] <= 1.0):
+        raise ConfigError(blame(
+            sources, "ud7l_diss",
+            f"numerics.ud7l_diss must be between 0 and 1, got {values['ud7l_diss']:g}"))
 
     if "vis_order" in values and values["vis_order"] not in VIS_ORDERS:
         raise ConfigError(blame(

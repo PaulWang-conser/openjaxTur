@@ -19,7 +19,7 @@ from .boundary import HALO_COPY, HALO_PERIODIC, LAP, PERIODIC, face_halo_mode
 from .errors import SetupError
 from .exchange import _mover, audit_collinear, exchange
 from .fields import INFLOW
-from .schemes import HYBRID_SCHEME, HYBRID_THETAS, theta_with_ghost_layer
+from .schemes import HYBRID_SCHEME, HYBRID_THETAS, UD7L_DISS, theta_with_ghost_layer
 from .solver import (hybrid_theta_inner, inviscid_rhs, rk3_q1, rk3_q1_exact,
                      rk3_q1_pair_hi, rk3_q2, rk3_q2_exact, rk3_q2_pair_hi, rk3_q3,
                      rk3_q3_exact, rk3_q3_pair)
@@ -122,7 +122,7 @@ class BlockKernels:
 
     def __init__(self, built: BlockSet, flux_scale, vis_order=None, plain=None,
                  scheme="WENO7", theta=HYBRID_THETAS, mu_t_fn=None, prt=None,
-                 tur_rhs=None):
+                 tur_rhs=None, ud7l_diss=UD7L_DISS):
         self.blocks = built.blocks
         self.names = [block.name for block in built.blocks]
         self.tables = built.tables
@@ -147,7 +147,7 @@ class BlockKernels:
         else:
             self.mu_t_fns = [mu_t_fn] * len(built.blocks)
         if plain is None:
-            plain = _plain_kernels(built, flux_scale, scheme, theta)
+            plain = _plain_kernels(built, flux_scale, scheme, theta, ud7l_diss)
         # 与粘性阶数无关的函数用同一批：compile_blocks 在同一组参考尺度、同一种格式下
         # 已经编过时就传进来
         self.prepare, self.rhs = plain.prepare, plain.rhs
@@ -170,7 +170,7 @@ class BlockKernels:
         # 开关留在 multiblock（README 写的位置），运行期从那里读，不在这儿另存一份。
         from . import multiblock as _multiblock
         self.rhs_flux = ([rhs_flux_kernel(block, built, vis_order, flux_scale, scheme, theta,
-                                          mu_t_fn=fn, prt=prt)
+                                          mu_t_fn=fn, prt=prt, ud7l_diss=ud7l_diss)
                           for block, fn in zip(built.blocks, self.mu_t_fns)]
                          if vis_order is not None and _multiblock._FUSED_RHS else None)
         self.divergence = ([divergence_kernel(block, vis_order, built) for block in built.blocks]
@@ -295,7 +295,8 @@ def flux_mu_t_kernel(block, order, built=None, mu_t_fn=None, prt=None):
     return _viscous_flux_kernel(block, order, built, mu_t_fn, prt, return_mu_t=True)
 
 
-def rhs_flux_kernel(block, built, order, flux_scale, scheme, theta, mu_t_fn=None, prt=None):
+def rhs_flux_kernel(block, built, order, flux_scale, scheme, theta, mu_t_fn=None, prt=None,
+                    ud7l_diss=UD7L_DISS):
     """一块“同一阶段状态同时算无粘右端项和粘性通量 Ev”的融合 jit。
 
     把 :func:`inviscid_rhs` 和 :func:`viscous_fluxes` 放进同一个函数、同一个 jit：逐元素
@@ -319,7 +320,7 @@ def rhs_flux_kernel(block, built, order, flux_scale, scheme, theta, mu_t_fn=None
                 zero_state_ghosts=False, dif_axis_map=block.dif_axis_map,
                 farfield=execution.farfield, faces=block.faces,
                 fill_state_halos=False, flux_scale=flux_scale, theta=theta,
-                theta_field=nodes)
+                theta_field=nodes, ud7l_diss=ud7l_diss)
             ev = viscous_fluxes(
                 q[:5], block.grid, execution.phys, bcs=execution.bcs, axes=block.axes,
                 dx=block.dxs, order=order, metrics=metrics,
@@ -418,7 +419,8 @@ def _pad_theta(theta, periodic):
     return theta
 
 
-def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THETAS):
+def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THETAS,
+                   ud7l_diss=UD7L_DISS):
     """与粘性无关的那部分求解函数：各块的物理准备、无粘 RHS、RK 组合和整轮的守恒量交换。"""
     gamma = built.gamma
     hybrid = scheme == HYBRID_SCHEME
@@ -434,7 +436,7 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
                 zero_state_ghosts=False, dif_axis_map=block.dif_axis_map,
                 farfield=block.execution.farfield, faces=block.faces,
                 fill_state_halos=False, flux_scale=flux_scale, theta=theta,
-                theta_field=nodes))
+                theta_field=nodes, ud7l_diss=ud7l_diss))
             return lambda q, nodes: inner(q, m, nodes)
         # inviscid_rhs only understands the 5 Euler components; a transport model
         # keeps its extra rows out of the inviscid flux entirely.
@@ -444,7 +446,8 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
             metrics=m, dif_bound=block.execution.band,
             zero_state_ghosts=False, dif_axis_map=block.dif_axis_map,
             farfield=block.execution.farfield, faces=block.faces,
-            fill_state_halos=False, flux_scale=flux_scale, theta=theta))
+            fill_state_halos=False, flux_scale=flux_scale, theta=theta,
+            ud7l_diss=ud7l_diss))
         return lambda q: inner(q, m)
 
     prepare = [jax.jit(block.execution.prepare) if block.prepare else None
@@ -514,7 +517,8 @@ def _plain_kernels(built: BlockSet, flux_scale, scheme="WENO7", theta=HYBRID_THE
 
 def compile_blocks(built: BlockSet, flux_scale, vis_order=None,
                    scheme="WENO7", theta=HYBRID_THETAS,
-                   mu_t_fn=None, prt=None, tur_rhs=None) -> BlockKernels:
+                   mu_t_fn=None, prt=None, tur_rhs=None,
+                   ud7l_diss=UD7L_DISS) -> BlockKernels:
     """给一套块编求解函数；同一套块、同一组参考尺度、同一个粘性导数的阶数、同一种格式只编一次。
 
     ``vis_order`` 是粘性导数的阶数，CD6 是 6、CD8 是 8（表见 ``CD_ORDER``）；
@@ -533,14 +537,15 @@ def compile_blocks(built: BlockSet, flux_scale, vis_order=None,
                else id(tur_rhs))
     key = (None if flux_scale is None else tuple(float(value) for value in flux_scale),
            vis_order, scheme, tuple(theta) if scheme == HYBRID_SCHEME else None,
+           float(ud7l_diss) if scheme == "UD7L" else None,
            turb_key, prt, tur_key)
     if key not in built.kernels:
-        plain = next((kernels for (scale, _, sch, th, tk, _p, _t), kernels in built.kernels.items()
+        plain = next((kernels for (scale, _, sch, th, ud, tk, _p, _t), kernels in built.kernels.items()
                       if scale == key[0] and sch == scheme and th == key[3]
-                      and tk is None), None)
+                      and ud == key[4] and tk is None), None)
         built.kernels[key] = BlockKernels(built, key[0], key[1], plain, scheme, theta,
                                           mu_t_fn=mu_t_fn, prt=prt,
-                                          tur_rhs=tur_rhs)
+                                          tur_rhs=tur_rhs, ud7l_diss=ud7l_diss)
     return built.kernels[key]
 
 

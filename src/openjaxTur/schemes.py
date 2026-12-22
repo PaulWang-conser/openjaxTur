@@ -1,6 +1,6 @@
 """对流通量分裂与界面重构格式。
 
-包含 UP7、NND2、WENO5、WENO7、MP-WENO、MUSCL3 等界面重构格式。各格式先把格点分裂通量重构到单元界面，再由
+包含 UP7、UD7L、NND2、WENO5、WENO7、MP-WENO、MUSCL3 等界面重构格式。各格式先把格点分裂通量重构到单元界面，再由
 ``solver.py`` 对相邻界面通量作差，形成守恒形式的无粘右端项。
 
 面通量约定：面 j 位于 cell j-1 与 cell j 之间（cell 为含鬼胞的全局索引，
@@ -27,15 +27,14 @@ UP7_M_OFF_LO = -2
 _UP7_DENOM = 420.0
 
 
-def _face_flux_along_last_axis(g, coeffs, off_lo=-3):
-    """沿 axis=-1 的 7 点迎风面通量。
+def _face_flux_along_last_axis(g, coeffs, off_lo=-3, denom=_UP7_DENOM):
+    """沿 axis=-1 的线性面通量重构。
 
     g: (..., nx+2*LAP)，含鬼胞。coeffs 从左到右对应模板偏移
-    off_lo..off_lo+6（相对面左邻 cell）。
+    off_lo..off_lo+len(coeffs)-1（相对面左邻 cell）。
     返回 (..., nx+1)：紧凑面数组，索引 j 对应物理面 j（cell j-1|j 之间），
     j=0..nx 覆盖内区全部左右面。模板 cell j-1+k 的数组索引为
-    j-1+k+LAP，P（k=-3..3）与 M（k=-2..4）的需求恰好落在 LAP=4 鬼胞内
-    。
+    j-1+k+LAP；UP7（k=-3..3 / -2..4）和 UD7L（k=-3..4）都落在 LAP=4 鬼胞内。
     """
     nx = g.shape[-1] - 2 * LAP
     lo, hi = 0, nx + 1                  # 输出面窗口（长 nx+1，紧凑索引）
@@ -43,7 +42,7 @@ def _face_flux_along_last_axis(g, coeffs, off_lo=-3):
     for k, c in enumerate(coeffs):
         off = off_lo + k
         acc = acc + c * g[..., lo - 1 + off + LAP: hi - 1 + off + LAP]
-    return acc / _UP7_DENOM
+    return acc / denom
 
 
 def _du_from_faces(F):
@@ -87,6 +86,47 @@ def up7_rhs_along_last_axis(fp, fm, h=1.0, bound=None, band_eps=None,
     """
     Fp = _face_flux_along_last_axis(fp, UP7_P_COEFFS, UP7_P_OFF_LO)
     Fm = _face_flux_along_last_axis(fm, UP7_M_COEFFS, UP7_M_OFF_LO)
+    if bound is not None and (bound[0] or bound[1]):
+        Fp, Fm = flux_band_faces(Fp, Fm, fp, fm, lo=bool(bound[0]), hi=bool(bound[1]),
+                                 band_eps=band_eps, stable=stable)
+    return _nonref_or_sum(Fp, Fm, h, nonref)
+
+
+# ---- UD7L：7 阶迎风与 8 阶中心面重构的线性混合 ----
+#: 缺省耗散系数（0 = 8 阶中心 CD8，1 = 7 阶迎风 UD7/UP7）
+UD7L_DISS = 0.5
+_UD7L_UD7_COEFFS = (-3.0, 25.0, -101.0, 319.0, 214.0, -38.0, 4.0, 0.0)
+_UD7L_CD8_COEFFS = (-3.0, 29.0, -139.0, 533.0, 533.0, -139.0, 29.0, -3.0)
+_UD7L_OFF_LO = -3
+_UD7L_DENOM = 840.0
+
+
+def ud7l_coefficients(diss=None):
+    """UD7L 的 8 点 P/M 面重构系数（分母 840）。
+
+    混合 diss*UD7/420 + (1-diss)*CD8/840：diss=1 退化为 UP7 的 7 阶迎风重构，
+    diss=0 为 8 阶中心重构；M 是 P 的 8 点反序镜像。
+    """
+    d = UD7L_DISS if diss is None else float(diss)
+    if not 0.0 <= d <= 1.0:
+        raise ValueError(f"UD7L dissipation coefficient must lie in [0, 1], got {diss!r}")
+    p = tuple((2.0 * d) * u + (1.0 - d) * c
+              for u, c in zip(_UD7L_UD7_COEFFS, _UD7L_CD8_COEFFS))
+    return p, p[::-1]
+
+
+def ud7l_rhs_along_last_axis(fp, fm, h=1.0, diss=None, bound=None, band_eps=None,
+                             stable=False, nonref=(False, False)):
+    """单方向 UD7L 通量差分（7 阶迎风 / 8 阶中心面重构的线性混合）。
+
+    fp/fm: (..., nx+2*LAP) 已填好鬼胞的正/负分裂通量场；h 网格步长。
+    diss: 耗散系数（0=8 阶中心，1=7 阶迎风；None 用 UD7L_DISS）。
+    bound/band_eps/stable/nonref 同 up7_rhs_along_last_axis；边界带用通用
+    WENO5 宏，与 UP7 相同。返回 (..., nx)。
+    """
+    coeff_p, coeff_m = ud7l_coefficients(diss)
+    Fp = _face_flux_along_last_axis(fp, coeff_p, _UD7L_OFF_LO, denom=_UD7L_DENOM)
+    Fm = _face_flux_along_last_axis(fm, coeff_m, _UD7L_OFF_LO, denom=_UD7L_DENOM)
     if bound is not None and (bound[0] or bound[1]):
         Fp, Fm = flux_band_faces(Fp, Fm, fp, fm, lo=bool(bound[0]), hi=bool(bound[1]),
                                  band_eps=band_eps, stable=stable)

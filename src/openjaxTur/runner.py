@@ -31,7 +31,7 @@ from .advance import run as advance
 from .ana import invalid_point
 from .cases import physical_params
 from .errors import RuntimeExecutionError, SetupError
-from .schemes import HYBRID_SCHEME, HYBRID_THETAS
+from .schemes import HYBRID_SCHEME, HYBRID_THETAS, UD7L_DISS
 from .solver import cfl_report, convective_cfl, largest_cfl
 from . import turbulentModel
 from .boundary import LAP
@@ -501,6 +501,8 @@ def _scheme_text(args) -> str:
     if args.scheme == HYBRID_SCHEME:
         theta = getattr(args, "theta", HYBRID_THETAS)
         text += f" theta={theta[0]:g}/{theta[1]:g}"
+    elif args.scheme == "UD7L":
+        text += f" diss={getattr(args, 'ud7l_diss', UD7L_DISS):g}"
     return text
 
 
@@ -655,7 +657,8 @@ def _start_multi(args, setup, boundary, source=None) -> StartedRun:
         tur_rhs = _tur_rhs_for_cgns(args, built, vis_order)
         kernels = multiblock.compile_blocks(built, setup.flux_scale, vis_order, args.scheme,
                                              getattr(args, "theta", HYBRID_THETAS),
-                                             mu_t_fn=mu_t_fn, prt=prt, tur_rhs=tur_rhs)
+                                             mu_t_fn=mu_t_fn, prt=prt, tur_rhs=tur_rhs,
+                                             ud7l_diss=getattr(args, "ud7l_diss", UD7L_DISS))
         dplur = None
         if getattr(args, "time_scheme", "rk3") == "dplur":
             _check_dplur_args(args, built, kernels)

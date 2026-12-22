@@ -26,9 +26,9 @@ from .boundary import (FARFIELD, HALO_COPY, HALO_PERIODIC, HALO_ZERO, INFLOW, LA
                        zero_nonperiodic_ghosts)
 from .fields import array_axis
 from .schemes import (_BAND_EP, _WENO5_EPS, _WENO7_EPS, HYBRID_SCHEME, HYBRID_THETAS,
-                     SOLVE_SCHEMES, extend_face_pressure, hybrid_rhs_along_last_axis,
+                     SOLVE_SCHEMES, UD7L_DISS, extend_face_pressure, hybrid_rhs_along_last_axis,
                      jameson_theta, split_thermo, steger_warming, theta_with_ghost_layer,
-                     up7_rhs_along_last_axis)
+                     ud7l_rhs_along_last_axis, up7_rhs_along_last_axis)
 from .viscous import dif_bound_for_axis
 
 
@@ -128,10 +128,10 @@ def _rhs_along_axis(cons, axis, grid, gamma, epsl_sw, bcs, dxs,
                     zero_flux_ghosts=False, zero_state_ghosts=False,
                     farfield=None, faces=None, fill_state_halos=True,
                     flux_scale=1.0, nonref=(False, False), theta=HYBRID_THETAS,
-                    theta_field=None):
+                    theta_field=None, ud7l_diss=UD7L_DISS):
     """单方向无粘 RHS：分裂 → 鬼胞填充 → 面通量 → 差分 → 铺回全场。
 
-    scheme: "UP7"、SOLVE_SCHEMES 里登记的名字（NND2、WENO5、WENO7、MPWENO5、MPWENO7），
+    scheme: "UP7"、"UD7L"、SOLVE_SCHEMES 里登记的名字（NND2、WENO5、WENO7、MPWENO5、MPWENO7），
             或三段式混合差分 HYBRID_SCHEME（"hybrid-up7w7w5JAM"）。
     bound: None 或 (lo,hi)，该方向两侧是否走面通量边界带（DIF_BOUND）。
     metric: None 或 (A1,A2,A3)，该方向的余子式场（随 cons 同形状）；
@@ -150,6 +150,8 @@ def _rhs_along_axis(cons, axis, grid, gamma, epsl_sw, bcs, dxs,
     theta_field: 混合格式用的节点 θ 场 (nk+2, nj+2, ni+2)，轴序同 cons（多块由阶段层
             给：内区节点 + 沿接口换来的鬼层一层）；None 时调 ``hybrid_theta_inner`` 按同一规则
             在这里现算（和阶段层同一条运算，求和顺序也相同）。
+    ud7l_diss: UD7L 的耗散系数（0=8 阶中心，1=7 阶迎风；``numerics.ud7l_diss``），
+            其他格式不读。
     """
     # 声速和分裂内核覆盖含鬼层区域，先准备状态，再逐点计算分裂通量。
     if fill_state_halos:
@@ -223,6 +225,10 @@ def _rhs_along_axis(cons, axis, grid, gamma, epsl_sw, bcs, dxs,
             du_var = up7_rhs_along_last_axis(fp[var], fm[var], dxs[axis], bound=bound,
                                              band_eps=eps_kwargs.get("band_eps"),
                                              stable=stable, nonref=nonref)
+        elif scheme == "UD7L":
+            du_var = ud7l_rhs_along_last_axis(
+                fp[var], fm[var], dxs[axis], diss=ud7l_diss, bound=bound,
+                band_eps=eps_kwargs.get("band_eps"), stable=stable, nonref=nonref)
         elif scheme == HYBRID_SCHEME:
             du_var = hybrid_rhs_along_last_axis(
                 fp[var], fm[var], theta_nodes, dxs[axis], bound=bound,
@@ -295,7 +301,7 @@ def inviscid_rhs(cons, grid, gamma=1.4, epsl_sw=0.0, bcs=None, axes=(0,), dx=Non
                 zero_flux_ghosts=False, zero_state_ghosts=False,
                 dif_axis_map=(0, 1, 2), farfield=None, faces=None,
                 fill_state_halos=True, flux_scale=None, theta=HYBRID_THETAS,
-                theta_field=None):
+                theta_field=None, ud7l_diss=UD7L_DISS):
     """无粘 RHS。bcs 与 axes 均按计算方向 (i,j,k) 排列；
     dx: 该方向的计算空间步长（直角算例可与物理步长一致；标量或三元组，
     与 axes 中的方向对应取用；
@@ -323,6 +329,7 @@ def inviscid_rhs(cons, grid, gamma=1.4, epsl_sw=0.0, bcs=None, axes=(0,), dx=Non
     其他格式不读。
     theta_field: 混合格式用的节点 θ 场 (nk+2, nj+2, ni+2)，轴序同 cons（多块由阶段层
     在状态 halo 交换之后算好、沿接口换过一层再传进来）；None 时各方向按同一规则现算。
+    ud7l_diss: UD7L 的耗散系数（0=8 阶中心，1=7 阶迎风；``numerics.ud7l_diss``）。
 
     1D 算例用 axes=(0,)；3D 用 (0,1,2)。返回与 cons 同 shape 的 du，
     鬼胞区为 0。
@@ -362,7 +369,8 @@ def inviscid_rhs(cons, grid, gamma=1.4, epsl_sw=0.0, bcs=None, axes=(0,), dx=Non
                                            fill_state_halos=fill_state_halos,
                                            flux_scale=scales[axis],
                                            nonref=nonref_axes[axis], theta=theta,
-                                           theta_field=theta_field))
+                                           theta_field=theta_field,
+                                           ud7l_diss=ud7l_diss))
     if metrics is not None:
         # 只看内区；鬼胞区 du 恒为 0，乘任何有限 Ajac 仍是 0
         du = du * metrics["Ajac"]

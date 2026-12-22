@@ -19,7 +19,7 @@ import numpy as np
 
 from . import runner, runtime_config, turbulentModel
 from .errors import SetupError
-from .schemes import HYBRID_THETAS
+from .schemes import HYBRID_THETAS, UD7L_DISS
 
 
 def build_parser(explicit_only=False):
@@ -133,7 +133,7 @@ def build_parser(explicit_only=False):
     if not explicit_only:
         # 混合格式的阈值只有 JSON 入口（numerics.theta），命令行不给。显式解析器不带这个缺省，
         # 否则它会被当成"命令行显式给的"，压掉 JSON 里的值
-        p.set_defaults(theta=HYBRID_THETAS)
+        p.set_defaults(theta=HYBRID_THETAS, ud7l_diss=UD7L_DISS)
     return p
 
 

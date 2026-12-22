@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-`openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 或可选的隐式 DPLUR/DP2M 时间推进、WENO / UP7 / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
+`openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 或可选的隐式 DPLUR/DP2M 时间推进、WENO / UP7 / UD7L / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
 **V1.1.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。本版本的 GPU 显存优化见 [v1.1.0 发布说明](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0)。
 
@@ -10,7 +10,7 @@
 
 - **多块 CGNS 网格**：支持单 zone 或多 zone，zone 之间 1 对 1 接口在每个 RK 阶段同步交换鬼胞，支持块内周期轴，曲线坐标度量由网格坐标自动计算。
 - **通过 JAX 在 GPU 上运行**：全部求解核函数 jit 编译；单 zone 网格整步编成一个 jit，多块按阶段调度。多 GPU 机器上各块按拓扑邻接与负载均衡自动分到可见设备，每块的状态和核函数都留在自己的设备上。
-- **格式丰富**：无粘 `UP7`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
+- **格式丰富**：无粘 `UP7`、`UD7L`、`NND2`、`MUSCL3`、`WENO5`、`WENO7`、`MPWENO5`、`MPWENO7` 以及混合格式 `hybrid-up7w7w5JAM`；粘性项 CD6/CD8 导数；几何量可选 FP64。
 - **可选隐式时间推进**：`time.scheme="dplur"` 启用 BDF2/DP2M + 对角预条件数据并行松弛（DPLUR），支持大物理步长；单块整步 jit、多块宿主逐段调度，检查点保存 `U^{n-1}` 历史供续算。
 - **湍流与亚格子模型**：`laminar`（及 `dns`）、`bl`、`les-sm`、`les-dsm`、`sa`、`sst`。
 - **湍流入口**：数字滤波入口（配合目标剖面），以及定常入口剖面、等温壁、远场与出口边界。
@@ -151,7 +151,7 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 | `mesh` | `format`（`cgns`）、`file`（CGNS 路径，必填） |
 | `boundary` | `wall_temperature`（必填，> 0）、`aoa`、`aoss`（度）、`farfield_band`（布尔）、`inflow`（`profile` 或 `digital_filter`）、`inflow_profile`（网格有 BCInflow 面时必填） |
 | `physics` | `Re`、`Ama`、`ref_t`（默认 288.15 K）、`pr`（0.7）、`prt`（0.9）、`turbulence`、`sst_tu`、`sst_nu_ratio`、`sa_nu_ratio` |
-| `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`viscous`、`vis_order`（`CD6`/`CD8`）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
+| `numerics` | `scheme`、`theta`（混合格式的 `[θ1, θ2]`）、`ud7l_diss`（UD7L 耗散系数，0=8 阶中心、1=7 阶迎风，缺省 0.5）、`viscous`、`vis_order`（`CD6`/`CD8`）、`precision_plan`（`two-float`/`fp32-exact-coeff`）、`geometry_fp64`、`compile_cache`、`compile_cache_dir` |
 | `time` | `dt`（必填）、`end_time`、`restart`、`resetmean`、`restart_allow_mismatch`、`scheme`（`rk3`/`dplur`）、`implicit_variant`（`dp2m`/`dp2`）、`implicit_residual`（`bdf2`/`cn`）、`m_max`、`p_max`、`eps` |
 | `output` | `dir`、`kstep_show`、`kstep_save`、`kstep_check`、`rolling_plt` |
 | `statistics` | `istride`、`time_mean` |
@@ -175,6 +175,10 @@ nohup python -u -m openjaxTur.main --config input.json > run.log 2>&1 &
 - 湍流模型：`laminar`/`dns`/`bl`/`les-sm`/`les-dsm`/`sa`/`sst` 均可用。Euler 5 行的对角预条件用 `μ_eff = μ + μ_t`（涡黏由 `viscous_fluxes` 同一次计算顺带返回）；`sa`/`sst` 的输运方程（SA 1 行 ρν̃，SST 2 行 ρk、ρω）不并入 Euler 的 5 行耦合块，而是在同一个内迭代里各自用标量对角预条件与标量邻点松弛（分块对角）：输运残差取真实半离散 RHS（`tur_rhs(..., dt=None)`），对角含对流谱半径、运动扩散系数 `D_eff`（SA `(μ+ρν̃)/(σρ)`，SST `(μ+σμ_t)/ρ`）与破坏项 Patankar 负斜率（SA `2·Cw1·fw·ν̃/dw²`，SST `β*ω`/`βω`），壁面 `dw≤0` 层不推进；`μ_t` 每 p 次从当前 `U^p` 刷新；收敛判据同时要求密度与各输运行相对变化 ≤ `eps`。
 - 边界回调与特殊边界脚本：支持库 `boundary(q, info)` 回调与 `specificboundary` 脚本。回调仍在每次 `prepare` 末尾按写权掩码生效；回调块全部物理面/块内周期面边界点上的 δU 置零（近似 Dirichlet），每次 `apply` 后 `prepare` 重新运行回调刷新边界值；多块在 `prepare` 后按 RK3 同样顺序做切口层同步 `sync` 再跨块交换；无回调时不增开销。
 - 当前限制：无其它限制（显式 `two-float` 仍被拒绝，见上）。空间格式与粘性项口径与 RK3 完全相同（包括混合格式与曲线度量）。
+
+### 低耗散迎风格式 UD7L
+
+`numerics.scheme = "UD7L"` 选 7 阶迎风重构（与 `UP7` 同一模板）和 8 阶中心重构的线性混合，耗散由 JSON 参数 `numerics.ud7l_diss`（0～1，缺省 0.5；命令行不给）控制：`0` 为 8 阶中心（CD8），`1` 为 7 阶迎风（与 `UP7` 逐位相同），中间值在保持 7 阶精度的同时降低耗散。边界带沿用与 `UP7`/WENO 相同的通用 WENO5 单侧宏；其他格式不读 `ud7l_diss`，默认格式仍为 `WENO7`。
 
 ## 网格与边界约定
 
