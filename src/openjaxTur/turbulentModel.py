@@ -47,6 +47,8 @@ MODEL_TABLE = {
     # Smagorinsky（静态）：保留作对照和退化基准。
     "les-sm": (5, "les"),
     "les-dsm": (5, "les"),
+    # WALE（Nicoud & Ducros 1999）：近壁 nu_t ~ y^3，纯剪切流中为零。
+    "les-wale": (5, "les"),
     # SA（Spalart-Allmaras）：第 6 分量是 rho*nu_tilde（守恒形式）。
     "sa": (6, "rans"),
     # SST（Menter k-omega）：第 6、7 分量是 rho*k、rho*omega。
@@ -479,6 +481,7 @@ TRANSPORT_NAMES = {
     "bl": (),
     "les-sm": (),
     "les-dsm": (),
+    "les-wale": (),
     "sa": ("rho_nu_tilde",),
     "sst": ("rho_k", "rho_omega"),
 }
@@ -775,10 +778,10 @@ def les_callback(dxs, shape, model="les-sm", grid=None, params=None, faces=None,
     """按名字造一个 LES 亚格子模型的 mu_t_fn 回调。
 
     签名与 bl_callback 一致：mu_t_fn(rho,u,v,w,mu,derivs,state) -> mu_t。
-    model 是 LES_MODELS 的键（les-sm / les-dsm）。options 透传给模型工厂。
+    model 是 LES_MODELS 的键（les-sm / les-dsm / les-wale）。options 透传给模型工厂。
     grid/faces/coords 给出且存在 j 法向 WALL 面时，按 wall_damping 处理壁面
-    （缺省 les-sm 用 van Driest 阻尼、les-dsm 只在壁面层置 0；不给出时保持纯模型，
-    单元测试用）。metrics 给出时滤波宽度和 DSM 的 test-filter 梯度都走曲线度量
+    （缺省 les-sm 用 van Driest 阻尼，les-dsm/les-wale 只在壁面层置 0；不给出时保持
+    纯模型，单元测试用）。metrics 给出时滤波宽度和 DSM 的 test-filter 梯度都走曲线度量
     （CGNS 网格 dxs=(1,1,1)）。
     """
     try:
@@ -952,6 +955,71 @@ def _les_dsm_callback(dxs, shape, order=6, alpha=DSM_ALPHA, metrics=None,
     return mu_t_fn
 
 
+#: WALE 常数 C_w（Nicoud & Ducros 1999 的标准取值 0.325）
+WALE_CW = 0.325
+
+
+def wale_mu_t(rho, mu, derivs, delta, cw=WALE_CW):
+    """WALE 亚格子涡黏（Nicoud & Ducros 1999）。
+
+    nu_t = (Cw*Delta)^2 * (Sd:Sd)^(3/2) / ((S:S)^(5/2) + (Sd:Sd)^(5/2))
+    其中 g_ij = du_i/dx_j，g2 = g g，S_ij = (g_ij + g_ji)/2，
+    Sd_ij = (g2_ij + g2_ji)/2 - delta_ij * trace(g2)/3。
+    纯剪切流中 g2 = 0、Sd = 0，所以 nu_t = 0；近壁给出 nu_t ~ y^3。
+    用 max(S:S, Sd:Sd) 归一化后再求幂，避免高梯度下 FP32 的 5/2 次幂溢出。
+    """
+    dtype = jnp.result_type(rho, derivs[0])
+    delta = jnp.asarray(delta, dtype=dtype)
+    ux, uy, uz, vx, vy, vz, wx, wy, wz = derivs
+
+    # g2 = g @ g，g_ij = du_i/dx_j
+    a11 = ux * ux + uy * vx + uz * wx
+    a12 = ux * uy + uy * vy + uz * wy
+    a13 = ux * uz + uy * vz + uz * wz
+    a21 = vx * ux + vy * vx + vz * wx
+    a22 = vx * uy + vy * vy + vz * wy
+    a23 = vx * uz + vy * vz + vz * wz
+    a31 = wx * ux + wy * vx + wz * wx
+    a32 = wx * uy + wy * vy + wz * wy
+    a33 = wx * uz + wy * vz + wz * wz
+
+    # S_ij S_ij（S 的对称部分）
+    s11, s22, s33 = ux, vy, wz
+    s12 = 0.5 * (uy + vx)
+    s13 = 0.5 * (uz + wx)
+    s23 = 0.5 * (vz + wy)
+    ss = (s11 * s11 + s22 * s22 + s33 * s33
+          + 2.0 * (s12 * s12 + s13 * s13 + s23 * s23))
+
+    # Sd_ij Sd_ij（g2 的对称部分减迹）
+    trace = (a11 + a22 + a33) / 3.0
+    d11, d22, d33 = a11 - trace, a22 - trace, a33 - trace
+    d12 = 0.5 * (a12 + a21)
+    d13 = 0.5 * (a13 + a31)
+    d23 = 0.5 * (a23 + a32)
+    sd = (d11 * d11 + d22 * d22 + d33 * d33
+          + 2.0 * (d12 * d12 + d13 * d13 + d23 * d23))
+
+    # (Sd:Sd)^(3/2) / ((S:S)^(5/2) + (Sd:Sd)^(5/2))
+    big = jnp.maximum(jnp.maximum(ss, sd), jnp.float32(1e-30)).astype(dtype)
+    sn = ss / big
+    dn = sd / big
+    num = dn * jnp.sqrt(dn)
+    den = big * (sn * sn * jnp.sqrt(sn) + dn * dn * jnp.sqrt(dn))
+    ratio = jnp.where(den > 0.0, num / jnp.maximum(den, jnp.float32(1e-30)), 0.0)
+    return (rho * (cw * delta) ** 2 * ratio).astype(dtype)
+
+
+def _les_wale_callback(dxs, shape, cw=WALE_CW, metrics=None, **_):
+    """WALE 回调（les-wale）：滤波宽度由网格定，壁面处理在 les_callback（默认 wall_zero）。"""
+    delta = filter_width(dxs, shape, metrics=metrics).astype(jnp.float32)
+
+    def mu_t_fn(rho, u, v, w, mu, derivs, state):
+        return wale_mu_t(rho, mu, derivs, delta, cw)
+
+    return mu_t_fn
+
+
 #: LES 模型注册表：``physics.turbulence`` 的名字 -> 回调工厂。
 #:
 #: 加新模型只往这里注册一项，求解器、配置、``viscous_fluxes`` 都不用改。
@@ -959,6 +1027,7 @@ def _les_dsm_callback(dxs, shape, order=6, alpha=DSM_ALPHA, metrics=None,
 LES_MODELS = {
     "les-sm": _les_smagorinsky_callback,
     "les-dsm": _les_dsm_callback,
+    "les-wale": _les_wale_callback,
 }
 
 

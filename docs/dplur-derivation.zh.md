@@ -181,7 +181,7 @@ $$\Gamma_{Av} = \Gamma_A + \frac{2\gamma\mu}{\Pr\,\rho\,\Delta x}, \qquad \Gamma
 
 $$\Gamma_{\alpha v} = \Gamma_\alpha + \frac{2\gamma\mu}{\Pr\,\rho}\,\frac{|A_{jac}|\,|A_\alpha|^2}{h_\alpha}$$
 
-直角网格（`Ajac=1`、`|A_\alpha|=1`、`h_\alpha=\Delta x`）退化为论文式 (23) 的 `2\gamma\mu/(\Pr\rho\Delta x)`；代入对角后得到 `\Delta t\,2\gamma\mu|A_{jac}|^2|A_\alpha|^2/(\Pr\rho h_\alpha^2)`，与粘性 RHS 特征值同阶。有涡黏的模型（`bl`/`les-sm`/`les-dsm`）用 `\mu_{eff} = \mu + \mu_t`：`viscous_fluxes` 算 Ev 时本来就要算 `\mu_t`，DPLUR 用 `flux_mu_t_kernel`（`viscous_fluxes(..., return_mu_t=True)`）在同一次调用里把内区 `\mu_t` 顺带交回，传给 `dplur_pack(..., mu_t=...)` 并入 `\Gamma_{\alpha v}`。Pr 仍用层流普朗特数 `\Pr`（对含 `\mu_t` 的热扩散 `\mu/\Pr + \mu_t/\Pr_t` 仍是保守上界）；固定点不受影响，只改变预条件强弱。`les-sm`/`les-dsm` 小算例已验证：小步长与 RK3 对拍、CFL≈0.88 时 `p_max=20` 内收敛。
+直角网格（`Ajac=1`、`|A_\alpha|=1`、`h_\alpha=\Delta x`）退化为论文式 (23) 的 `2\gamma\mu/(\Pr\rho\Delta x)`；代入对角后得到 `\Delta t\,2\gamma\mu|A_{jac}|^2|A_\alpha|^2/(\Pr\rho h_\alpha^2)`，与粘性 RHS 特征值同阶。有涡黏的模型（`bl`/`les-sm`/`les-dsm`/`les-wale`）用 `\mu_{eff} = \mu + \mu_t`：`viscous_fluxes` 算 Ev 时本来就要算 `\mu_t`，DPLUR 用 `flux_mu_t_kernel`（`viscous_fluxes(..., return_mu_t=True)`）在同一次调用里把内区 `\mu_t` 顺带交回，传给 `dplur_pack(..., mu_t=...)` 并入 `\Gamma_{\alpha v}`。Pr 仍用层流普朗特数 `\Pr`（对含 `\mu_t` 的热扩散 `\mu/\Pr + \mu_t/\Pr_t` 仍是保守上界）；固定点不受影响，只改变预条件强弱。`les-sm`/`les-dsm` 小算例已验证：小步长与 RK3 对拍、CFL≈0.88 时 `p_max=20` 内收敛。
 
 对角 `D` 与邻点系数相应换成 `\Gamma_{\alpha v}`。
 

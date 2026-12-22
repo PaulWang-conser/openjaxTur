@@ -39,8 +39,8 @@ DEFAULT_IMPLICIT_VARIANT = "dp2"
 IMPLICIT_RESIDUALS = ("bdf2", "cn")
 # 湍流模型的合法取值（turbulentModel.MODEL_TABLE 的另一份，避免循环导入）。
 # laminar/dns: mu_t ≡ 0；bl: 零方程 RANS；les-*: 亚格子模型族，每种一个名字
-# （les-sm 是静态 Smagorinsky，les-dsm 是 Germano-Lilly 动态 Smagorinsky）。
-TURBULENCE_MODELS = ("laminar", "dns", "bl", "les-sm", "les-dsm", "sa", "sst")
+# （les-sm 是静态 Smagorinsky，les-dsm 是 Germano-Lilly 动态 Smagorinsky，les-wale 是 WALE）。
+TURBULENCE_MODELS = ("laminar", "dns", "bl", "les-sm", "les-dsm", "les-wale", "sa", "sst")
 from .cases import CASE_NAMES
 
 MESH_FORMATS = ("cgns",)
