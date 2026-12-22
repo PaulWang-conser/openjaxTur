@@ -4,7 +4,7 @@
 
 `openjaxTur` 是一个基于 JAX 的可压缩 Navier–Stokes 方程有限差分求解器，支持结构化 CGNS 网格（单块或多块）。程序求解五个守恒变量，采用显式 SSP-RK3 或可选的隐式 DPLUR/DP2M 时间推进、WENO / UP7 / UD7L / 混合格式重构、CD6/CD8 粘性项导数，支持多种湍流与亚格子模型以及数字滤波湍流入口。
 
-**V1.1.0 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。本版本的 GPU 显存优化见 [v1.1.0 发布说明](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0)。
+**V1.1.5 版本。** 当前范围：只支持 CGNS 网格（不提供内置网格；示例算例的网格由脚本生成）。多块网格会自动把各块分配到当前可见的多张 GPU 上；单 zone 网格仍在一张设备上运行。1.1.5 版本新增隐式 DPLUR/DP2M 时间推进（含 SA/SST 输运、数字滤波入口与边界回调）、低耗散迎风格式 UD7L 与 WALE 亚格子模型，详见 [`docs/dplur-derivation.zh.md`](docs/dplur-derivation.zh.md) 及下文各节；v1.1.0 的 GPU 显存优化见 [v1.1.0 发布说明](https://github.com/PaulWang-conser/openjaxTur/releases/tag/v1.1.0)。
 
 ## 主要特性与优势
 

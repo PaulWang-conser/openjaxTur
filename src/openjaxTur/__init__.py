@@ -24,6 +24,6 @@ from . import config, fields, schemes, solver
 try:
     __version__ = _distribution_version("openjaxTur")
 except PackageNotFoundError:      # running from a source tree that is not installed
-    __version__ = "1.1.0"
+    __version__ = "1.1.5"
 
 __all__ = ["config", "fields", "schemes", "solver", "__version__"]
